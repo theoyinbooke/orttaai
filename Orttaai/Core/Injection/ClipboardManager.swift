@@ -7,6 +7,10 @@ import os
 /// Testable seam over pasteboard save/set/restore so injection tests can
 /// assert clipboard semantics without touching the real system pasteboard.
 protocol ClipboardManaging: AnyObject {
+    /// Starts reading the current pasteboard in the background (keyed by
+    /// `changeCount`) so `save(giveUpAfterMs:)` can reuse it in ~0 ms when
+    /// recording stops.
+    func prepareSnapshot()
     /// The pasteboard's contents to restore later, or nil when reading them
     /// took longer than `giveUpAfterMs` (see `ClipboardManager.saveLimitMs`).
     func save(giveUpAfterMs: Int) async -> [ClipboardManager.SavedItem]?
@@ -23,6 +27,7 @@ protocol ClipboardManaging: AnyObject {
 }
 
 extension ClipboardManaging {
+    func prepareSnapshot() {}
     func copiedFromEmptySelection() -> Bool { false }
 }
 
@@ -40,8 +45,14 @@ final class ClipboardManager: ClipboardManaging {
     /// paste for 22 s. Data from apps on this Mac arrives well within this.
     nonisolated static let saveLimitMs = 1_000
 
+    private struct PrefetchedSnapshot: Sendable {
+        let changeCount: Int
+        let task: Task<[SavedItem]?, Never>
+    }
+
     private let pasteboard: NSPasteboard
     private let readItems: @Sendable () -> [SavedItem]
+    private let prefetched = OSAllocatedUnfairLock<PrefetchedSnapshot?>(initialState: nil)
 
     /// - Parameters:
     ///   - pasteboard: the pasteboard to manage. Tests pass a private one, so
@@ -60,13 +71,58 @@ final class ClipboardManager: ClipboardManaging {
         readItems()
     }
 
-    /// Reads the pasteboard away from the main thread, giving up after
-    /// `limitMs`. A read given up on finishes in the background and is
-    /// dropped: new contents can be staged meanwhile, and they make the late
-    /// read come back empty.
-    func save(giveUpAfterMs limitMs: Int) async -> [SavedItem]? {
+    /// Reads the current pasteboard in the background while the user is still
+    /// speaking, keyed by `changeCount`. When `save(giveUpAfterMs:)` runs at
+    /// paste time and the pasteboard hasn't changed, it reuses the completed
+    /// snapshot (or a known timeout for an unreachable Universal Clipboard
+    /// item) in 0 ms instead of blocking paste.
+    func prepareSnapshot() {
+        prepareSnapshot(giveUpAfterMs: Self.saveLimitMs)
+    }
+
+    func prepareSnapshot(giveUpAfterMs limitMs: Int) {
+        let count = changeCount
+        let alreadyPrefetched = prefetched.withLock { current in
+            current?.changeCount == count
+        }
+        guard !alreadyPrefetched else { return }
+
         let readItems = self.readItems
-        return await withCheckedContinuation { continuation in
+        let task = Task<[SavedItem]?, Never>(priority: .userInitiated) {
+            await Self.readWithTimeout(readItems: readItems, limitMs: limitMs)
+        }
+        prefetched.withLock { $0 = PrefetchedSnapshot(changeCount: count, task: task) }
+    }
+
+    /// Reads the pasteboard away from the main thread, giving up after
+    /// `limitMs`. Reuses an in-flight or completed `prepareSnapshot()` for the
+    /// same `changeCount` when available.
+    func save(giveUpAfterMs limitMs: Int) async -> [SavedItem]? {
+        let count = changeCount
+        let matching = prefetched.withLock { state -> PrefetchedSnapshot? in
+            guard let snapshot = state, snapshot.changeCount == count else {
+                state = nil
+                return nil
+            }
+            state = nil
+            return snapshot
+        }
+
+        if let matching {
+            let items = await matching.task.value
+            if changeCount == count {
+                return items
+            }
+            // Clipboard changed while awaiting the prefetch; read the newer contents.
+        }
+        return await Self.readWithTimeout(readItems: readItems, limitMs: limitMs)
+    }
+
+    private static func readWithTimeout(
+        readItems: @escaping @Sendable () -> [SavedItem],
+        limitMs: Int
+    ) async -> [SavedItem]? {
+        await withCheckedContinuation { continuation in
             let answered = OSAllocatedUnfairLock(initialState: false)
             let answer: @Sendable ([SavedItem]?) -> Void = { items in
                 let isFirst = answered.withLock { done in

@@ -1,6 +1,7 @@
 // WordBoostChunks.swift
 // Orttaai
 
+import Accelerate
 import Foundation
 
 /// Word Boost's per-frame CTC scores, split into the same 15 s chunks with
@@ -68,15 +69,43 @@ nonisolated enum WordBoostChunks {
         return stitched
     }
 
-    /// log((exp(a) + exp(b)) / 2) for each token, computed stably.
+    /// log((exp(a) + exp(b)) / 2) for each token, computed stably with vDSP/vForce.
     static func averagedFrame(_ existing: [Float], _ incoming: [Float]) -> [Float] {
         let count = min(existing.count, incoming.count)
         guard count > 0 else { return existing }
         let log2: Float = 0.69314718
+        var maxVals = [Float](repeating: 0, count: count)
+        let nLen = vDSP_Length(count)
+        vDSP_vmax(existing, 1, incoming, 1, &maxVals, 1, nLen)
+
+        var minOfMax: Float = 0
+        vDSP_minv(maxVals, 1, &minOfMax, nLen)
+        if minOfMax.isFinite {
+            var diffA = [Float](repeating: 0, count: count)
+            var diffB = [Float](repeating: 0, count: count)
+            // vDSP_vsub computes C = B - A, so pass (maxVals, existing) -> existing - maxVals.
+            vDSP_vsub(maxVals, 1, existing, 1, &diffA, 1, nLen)
+            vDSP_vsub(maxVals, 1, incoming, 1, &diffB, 1, nLen)
+            var expA = [Float](repeating: 0, count: count)
+            var expB = [Float](repeating: 0, count: count)
+            var sumExp = [Float](repeating: 0, count: count)
+            var logSum = [Float](repeating: 0, count: count)
+            var out = [Float](repeating: 0, count: count)
+            var n32 = Int32(count)
+            vvexpf(&expA, diffA, &n32)
+            vvexpf(&expB, diffB, &n32)
+            vDSP_vadd(expA, 1, expB, 1, &sumExp, 1, nLen)
+            vvlogf(&logSum, sumExp, &n32)
+            vDSP_vadd(maxVals, 1, logSum, 1, &out, 1, nLen)
+            var negLog2 = -log2
+            vDSP_vsadd(out, 1, &negLog2, &sumExp, 1, nLen)
+            return sumExp
+        }
+
         return (0..<count).map { index in
             let a = existing[index]
             let b = incoming[index]
-            let m = max(a, b)
+            let m = maxVals[index]
             guard m != -Float.infinity else { return -Float.infinity }
             return m + logf(expf(a - m) + expf(b - m)) - log2
         }

@@ -567,8 +567,6 @@ final class DictationCoordinator {
         recordingMode = .pushToTalk
         sessionKind = kind
         editSelection = selection
-        // The next insertion would mix into the field being watched.
-        editLearner?.finishCurrentWatch()
         editLearner?.prepare(targetApp: frontmostApp)
         selectionPeekTask?.cancel()
         selectionPeekTask = nil
@@ -597,6 +595,12 @@ final class DictationCoordinator {
             targetApp = frontmostApp
             let selectedDeviceID = settings.selectedInputDeviceID
             try audioService.startCapture(deviceID: selectedDeviceID)
+            // Finish any previous edit watch once the mic is open so a slow
+            // previous app's AX read never delays capture start.
+            editLearner?.finishCurrentWatch()
+            // Snapshot the pasteboard in the background while speaking so slow
+            // or Universal Clipboard items don't stall paste at key-up.
+            injectionService.prepareClipboardSnapshot()
             recordingInputDeviceName = audioService.activeInputDeviceName
             recordingInputTransport = audioService.activeInputTransport
             state = .recording(startTime: Date())

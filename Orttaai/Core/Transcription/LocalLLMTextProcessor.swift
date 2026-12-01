@@ -429,3 +429,9 @@ extension LocalLLMTextProcessor: WordBoostVocabularyProviding {
         (baseProcessor as? WordBoostVocabularyProviding)?.wordBoostTerms() ?? []
     }
 }
+
+extension LocalLLMTextProcessor: VocabularyBiasProviding {
+    func vocabularyBiasTerms() -> [String] {
+        (baseProcessor as? VocabularyBiasProviding)?.vocabularyBiasTerms() ?? []
+    }
+}

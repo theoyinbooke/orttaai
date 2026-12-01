@@ -43,6 +43,8 @@ final class S1MiniPolishController {
     private var loading: Task<S1MiniPolisher?, Never>?
     /// The warm-up run for the loaded model, so it runs once per load.
     private var warming: Task<Void, Never>?
+    /// Bumped on unload so an in-flight load never publishes a stale model.
+    private var generation = 0
 
     init(locator: ModelDirectoryLocator = .shared) {
         self.locator = locator
@@ -138,6 +140,7 @@ final class S1MiniPolishController {
     /// Frees the model's memory when Polish is turned off or another engine
     /// is chosen.
     func unload() {
+        generation += 1
         warming?.cancel()
         warming = nil
         guard polisher != nil else { return }
@@ -165,17 +168,23 @@ final class S1MiniPolishController {
     }
 
     private func load() async -> S1MiniPolisher? {
+        let loadGeneration = generation
         do {
             let access = try await locator.beginAccess(createIfNeeded: false, requiresWrite: false)
             guard await locator.probe({ ExpressModelStore.isInstalled(ExpressModelStore.s1Mini, in: access.url) }) == true else {
-                status = .notInstalled
+                if generation == loadGeneration { status = .notInstalled }
                 return nil
             }
+            guard generation == loadGeneration else { return nil }
             status = .loading
             let path = ExpressModelStore.folder(for: ExpressModelStore.s1Mini, in: access.url)
                 .appendingPathComponent(Self.modelFileName).path
             let loaded = S1MiniPolisher(modelPath: path)
             let seconds = try await loaded.load()
+            guard generation == loadGeneration else {
+                await loaded.unload()
+                return nil
+            }
             self.access = access
             polisher = loaded
             status = .ready
@@ -183,7 +192,7 @@ final class S1MiniPolishController {
             return loaded
         } catch {
             Logger.ai.error("Loading S1-mini failed: \(error.localizedDescription, privacy: .public)")
-            status = .failed(error.localizedDescription)
+            if generation == loadGeneration { status = .failed(error.localizedDescription) }
             return nil
         }
     }
@@ -267,5 +276,11 @@ extension S1MiniPolishProcessor: PolishWarming {
 extension S1MiniPolishProcessor: WordBoostVocabularyProviding {
     func wordBoostTerms() -> [WordBoostTerm] {
         (baseProcessor as? WordBoostVocabularyProviding)?.wordBoostTerms() ?? []
+    }
+}
+
+extension S1MiniPolishProcessor: VocabularyBiasProviding {
+    func vocabularyBiasTerms() -> [String] {
+        (baseProcessor as? VocabularyBiasProviding)?.vocabularyBiasTerms() ?? []
     }
 }

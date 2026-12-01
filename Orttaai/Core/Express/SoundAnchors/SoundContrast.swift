@@ -112,7 +112,7 @@ nonisolated enum SoundContrast {
         return Window(
             frames: lower..<upper,
             before: words[first..<range.lowerBound].map(\.text).joined(separator: " "),
-            after: words[range.upperBound...last].map(\.text).joined(separator: " ")
+            after: words[range.upperBound..<(last + 1)].map(\.text).joined(separator: " ")
         )
     }
 

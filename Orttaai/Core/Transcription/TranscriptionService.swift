@@ -1,6 +1,7 @@
 // TranscriptionService.swift
 // Orttaai
 
+import Accelerate
 import Foundation
 import CoreML
 import WhisperKit
@@ -177,6 +178,10 @@ actor TranscriptionService: Transcribing {
     /// median 1.3 s of silence before the key was released, at least 0.5 s
     /// in 234 of 239.
     static let expressEarlyDecodeSilenceSampleCount = transcriptionSampleRate / 2
+    /// Above this recording length (90 s), skip whole-recording early decodes
+    /// at mid-recording pauses so long hands-free sessions don't burn O(N^2)
+    /// ANE work; Word Boost chunks still prepare incrementally in 15 s steps.
+    static let expressEarlyDecodeMaxSampleCount = transcriptionSampleRate * 90
     /// The latest audio searched for that pause.
     static let expressPauseProbeSampleCount = transcriptionSampleRate * 3
     /// Pause commits below this length risk hallucinated decodes; skip them.
@@ -390,8 +395,8 @@ actor TranscriptionService: Transcribing {
         loadedModelIDValue = model.modelID
         modelStorageAccess = access
         wordBoostTermCount = await backend.setWordBoost(wordBoostTerms)
-        SoundAnchorStore.shared.setSoundIsListening(wordBoostTermCount > 0)
-        await backend.setSoundAnchors(await SoundAnchorStore.shared.bookForDictation(terms: wordBoostTerms))
+        appliedSoundAnchorKey = nil
+        await syncSoundAnchors(to: backend, terms: wordBoostTerms)
         Logger.transcription.info("Model loaded: \(model.modelID)")
     }
 
@@ -407,17 +412,39 @@ actor TranscriptionService: Transcribing {
         wordBoostTerms = terms
         if let expressBackend {
             wordBoostTermCount = await expressBackend.setWordBoost(terms)
-            SoundAnchorStore.shared.setSoundIsListening(wordBoostTermCount > 0)
-            await expressBackend.setSoundAnchors(await SoundAnchorStore.shared.bookForDictation(terms: terms))
+            await syncSoundAnchors(to: expressBackend, terms: terms)
         }
     }
 
     // MARK: Sound anchors
 
+    private var appliedSoundAnchorKey: (terms: [WordBoostTerm], listening: Bool, revision: UInt64)?
+
+    private var soundAnchorsEnabled: Bool {
+        wordBoostTermCount > 0 && ExpressEngine.usesEnglishPostProcessing(language: language)
+    }
+
+    private func syncSoundAnchors(to backend: any ExpressBackend, terms: [WordBoostTerm]) async {
+        let listening = soundAnchorsEnabled
+        SoundAnchorStore.shared.setSoundIsListening(listening)
+        let revision = SoundAnchorStore.shared.currentRevision
+        if let applied = appliedSoundAnchorKey,
+           applied.listening == listening,
+           applied.revision == revision,
+           applied.terms == terms {
+            return
+        }
+        appliedSoundAnchorKey = (terms, listening, revision)
+        await backend.setSoundAnchors(
+            listening ? await SoundAnchorStore.shared.bookForDictation(terms: terms) : SoundAnchorBook()
+        )
+    }
+
     /// Hands the transcriber what your fixes have taught since it last asked.
     func refreshSoundAnchors() async {
         guard let expressBackend else { return }
-        await expressBackend.setSoundAnchors(await SoundAnchorStore.shared.bookForDictation(terms: wordBoostTerms))
+        appliedSoundAnchorKey = nil
+        await syncSoundAnchors(to: expressBackend, terms: wordBoostTerms)
     }
 
     /// Each heard word the sound anchors judged in the last decode.
@@ -599,11 +626,20 @@ actor TranscriptionService: Transcribing {
             return
         }
 
-        // Otherwise speculatively decode the uncommitted tail, one decode in
-        // flight at a time.
+        // Otherwise speculatively decode the uncommitted tail once the speaker
+        // has briefly paused: mid-speech tail decodes are never displayed live
+        // and cannot be reused if speech continues after them, so gating on a
+        // short pause saves significant ANE power while keeping instant stop
+        // latency (234 of 239 dictations end with >= 0.5 s of silence).
         guard session.speculativeTask == nil else { return }
         guard pendingSamples >= Self.liveTranscriptionMinSampleCount else { return }
         guard recordedSampleCount - session.lastQueuedSampleCount >= Self.liveTranscriptionIncrementSampleCount else { return }
+        let probeStart = max(pendingAudio.startIndex, pendingAudio.endIndex - Self.expressPauseProbeSampleCount)
+        let probe = pendingAudio[probeStart..<pendingAudio.endIndex]
+        guard Self.containsSpeechEnergy(probe),
+              let speechEnd = Self.lastSpeechSampleIndex(in: probe, threshold: Self.pauseEnergyThreshold(in: probe)),
+              probe.count - speechEnd >= Self.expressEarlyDecodeSilenceSampleCount
+        else { return }
 
         let sessionID = session.id
         let base = session.committedSampleCount
@@ -654,6 +690,7 @@ actor TranscriptionService: Transcribing {
     private func startExpressEarlyDecodeAtPause(backend: any ExpressBackend) {
         guard var session = liveSession, !session.expressEarlyDecodeRunning else { return }
         let recorded = expressRecording.count
+        guard recorded <= Self.expressEarlyDecodeMaxSampleCount else { return }
         let probeStart = max(0, recorded - Self.expressPauseProbeSampleCount)
         let probe = expressRecording[probeStart...]
         guard Self.containsSpeechEnergy(probe),
@@ -813,19 +850,25 @@ actor TranscriptionService: Transcribing {
                 : .expressSegmentFallback
         }
         // The decode started at the speaker's last pause is this one, when
-        // nothing but silence followed it.
-        if let early = liveSession?.expressEarlyDecode,
-           Self.speculativeCoverageIsSufficient(coveredSampleCount: early.coveredSampleCount, audioSamples: audioSamples) {
-            let awaitStarted = clock.now
-            let decoded = await early.task.value
-            trace.msAwaitingSpeculative = Self.milliseconds(since: awaitStarted, on: clock)
-            if let decoded,
-               case let text = Self.normalizedTranscriptionText(formatExpressNumbers(decoded)), !text.isEmpty,
-               (try? Self.rejectNonSpeechArtifact(text, audioSamples: audioSamples)) != nil {
-                await backend.discardPreparedWordBoost()
-                trace.path = .expressEarlyDecode
-                trace.msTotal = Self.milliseconds(since: started, on: clock)
-                return (text, trace)
+        // nothing but silence followed it. If the speaker went on after the
+        // pause, cancel and drain the stale early decode before starting the
+        // final decode so two transcribes never interleave on the actor.
+        if let early = liveSession?.expressEarlyDecode {
+            if Self.speculativeCoverageIsSufficient(coveredSampleCount: early.coveredSampleCount, audioSamples: audioSamples) {
+                let awaitStarted = clock.now
+                let decoded = await early.task.value
+                trace.msAwaitingSpeculative = Self.milliseconds(since: awaitStarted, on: clock)
+                if let decoded,
+                   case let text = Self.normalizedTranscriptionText(formatExpressNumbers(decoded)), !text.isEmpty,
+                   (try? Self.rejectNonSpeechArtifact(text, audioSamples: audioSamples)) != nil {
+                    await backend.discardPreparedWordBoost()
+                    trace.path = .expressEarlyDecode
+                    trace.msTotal = Self.milliseconds(since: started, on: clock)
+                    return (text, trace)
+                }
+            } else {
+                early.task.cancel()
+                _ = await early.task.value
             }
         }
         let decodeStarted = clock.now
@@ -1933,11 +1976,12 @@ actor TranscriptionService: Transcribing {
 
     nonisolated static func frameRMS(_ samples: ArraySlice<Float>) -> Float {
         guard !samples.isEmpty else { return 0 }
-        var sum: Float = 0
-        for sample in samples {
-            sum += sample * sample
+        return samples.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return 0 }
+            var rms: Float = 0
+            vDSP_rmsqv(base, 1, &rms, vDSP_Length(buffer.count))
+            return rms
         }
-        return (sum / Float(samples.count)).squareRoot()
     }
 
     /// Estimate the background from the quietest tenth of full 100ms frames.

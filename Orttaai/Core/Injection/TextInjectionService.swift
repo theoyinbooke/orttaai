@@ -82,6 +82,9 @@ struct InjectionTelemetry: Sendable {
 
 protocol TextInjecting: AnyObject {
     var lastInjectionTelemetry: InjectionTelemetry? { get }
+    /// Pre-snapshots the current pasteboard while recording so paste time
+    /// doesn't wait on slow or Universal Clipboard reads.
+    func prepareClipboardSnapshot()
     func inject(text: String, targetApp: NSRunningApplication?) async -> InjectionResult
     /// The same, for text that replaces a selection. When the paste had to
     /// wait for the app to come back to the front, `confirmAfterWaiting` is
@@ -96,6 +99,7 @@ protocol TextInjecting: AnyObject {
 
 extension TextInjecting {
     var lastInjectionTelemetry: InjectionTelemetry? { nil }
+    func prepareClipboardSnapshot() {}
 
     func inject(
         text: String,
@@ -271,6 +275,10 @@ final class TextInjectionService: TextInjecting {
         return Self.assessSecureField(inspection) == .blocked
     }
 
+    func prepareClipboardSnapshot() {
+        clipboard.prepareSnapshot()
+    }
+
     func inject(text: String, targetApp: NSRunningApplication? = nil) async -> InjectionResult {
         await inject(text: text, targetApp: targetApp, confirmAfterWaiting: nil)
     }
@@ -400,11 +408,12 @@ final class TextInjectionService: TextInjecting {
 
             // Brief stabilization delay after activation so the window server
             // finishes transferring keyboard focus before the CGEvent arrives.
+            // Skip when the target app was already in front on attempt 1 (no
+            // focus transfer occurred).
             if unverifiedPolicy == .guardedRestoreAfterUnverifiedSuccess {
-                // Codex's Electron editor transfers focus and consumes the
-                // pasteboard asynchronously. Give it a real focus-settling
-                // window before sending the single, non-duplicating paste.
-                try? await Task.sleep(nanoseconds: 120_000_000) // 120ms
+                if !wasInFront || attempt == 2 {
+                    try? await Task.sleep(nanoseconds: 120_000_000) // 120ms
+                }
             } else if !wasInFront || attempt == 2 {
                 // Only when focus moved. Activating an app already in front
                 // often takes 1-4 ms, which added this pause to about half of
@@ -639,6 +648,9 @@ final class TextInjectionService: TextInjecting {
         timeoutMs: Int
     ) async -> Int {
         guard let app, app.bundleIdentifier != Bundle.main.bundleIdentifier else {
+            return 0
+        }
+        if isInFront(app) {
             return 0
         }
 

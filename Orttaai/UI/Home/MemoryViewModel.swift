@@ -83,6 +83,7 @@ final class MemoryViewModel {
 
         do {
             if let editingDictionaryID {
+                let previous = dictionaryEntries.first { $0.id == editingDictionaryID }
                 _ = try databaseManager.updateDictionaryEntry(
                     id: editingDictionaryID,
                     source: dictionarySourceDraft,
@@ -90,6 +91,13 @@ final class MemoryViewModel {
                     isCaseSensitive: dictionaryCaseSensitiveDraft,
                     isActive: dictionaryActiveDraft
                 )
+                if let previous {
+                    let changed = previous.source.caseInsensitiveCompare(dictionarySourceDraft.trimmingCharacters(in: .whitespacesAndNewlines)) != .orderedSame
+                        || previous.target.caseInsensitiveCompare(dictionaryTargetDraft.trimmingCharacters(in: .whitespacesAndNewlines)) != .orderedSame
+                    if changed || !dictionaryActiveDraft {
+                        forgetAnchorForRemovedOrDisabledEntry(previous, in: databaseManager)
+                    }
+                }
             } else {
                 _ = try databaseManager.upsertDictionaryEntry(
                     source: dictionarySourceDraft,
@@ -129,8 +137,8 @@ final class MemoryViewModel {
 
         do {
             _ = try databaseManager.deleteDictionaryEntry(id: id)
-            // What the word taught about its sound goes with it.
-            SoundAnchorStore.shared.forget(term: entry.target)
+            // What the word (or alias) taught about its sound goes with it.
+            forgetAnchorForRemovedOrDisabledEntry(entry, in: databaseManager)
             if editingDictionaryID == id {
                 resetDictionaryDraft()
             }
@@ -153,10 +161,25 @@ final class MemoryViewModel {
                 isCaseSensitive: entry.isCaseSensitive,
                 isActive: isActive
             )
+            if !isActive {
+                forgetAnchorForRemovedOrDisabledEntry(entry, in: databaseManager)
+            }
             errorMessage = nil
             load()
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    private func forgetAnchorForRemovedOrDisabledEntry(_ entry: DictionaryEntry, in databaseManager: DatabaseManager) {
+        let activeEntries = (try? databaseManager.fetchDictionaryEntries(includeInactive: false)) ?? []
+        let targetStillActive = activeEntries.contains {
+            $0.target.caseInsensitiveCompare(entry.target) == .orderedSame
+        }
+        if targetStillActive {
+            SoundAnchorStore.shared.forget(heard: entry.source, term: entry.target)
+        } else {
+            SoundAnchorStore.shared.forget(term: entry.target)
         }
     }
 

@@ -1,3 +1,4 @@
+import CoreML
 import Foundation
 import XCTest
 @testable import Orttaai
@@ -75,6 +76,32 @@ final class SoundContrastTests: XCTestCase {
         let words = ["Can", "you", "open", "email", "and", "check"].map { SoundWord(text: $0, start: 0, end: 0) }
         let spelled = ["can", "you", "open", "emmaler", "and", "check"]
         XCTAssertTrue(SoundContrast.spelling(of: 3..<4, in: words, spelled: spelled) == "emmaler")
+    }
+
+    func testWindowAtEndOfTranscriptAndSingleWordDoesNotCrash() {
+        let twoWords = [
+            SoundWord(text: "open", start: 0.0, end: 0.2),
+            SoundWord(text: "cloud", start: 0.3, end: 0.5),
+        ]
+        let endWindow = SoundContrast.window(for: 1..<2, in: twoWords, frameDuration: 0.04, frameCount: 20)
+        XCTAssertEqual(endWindow?.before, "open")
+        XCTAssertEqual(endWindow?.after, "")
+        XCTAssertEqual(endWindow?.frames, 0..<20)
+
+        let singleWord = [SoundWord(text: "cloud", start: 0.0, end: 0.3)]
+        let singleWindow = SoundContrast.window(for: 0..<1, in: singleWord, frameDuration: 0.04, frameCount: 10)
+        XCTAssertEqual(singleWindow?.before, "")
+        XCTAssertEqual(singleWindow?.after, "")
+        XCTAssertEqual(singleWindow?.frames, 0..<10)
+
+        let withEnding = [
+            SoundWord(text: "open", start: 0.0, end: 0.2),
+            SoundWord(text: "email", start: 0.3, end: 0.5),
+            SoundWord(text: "or", start: 0.5, end: 0.6),
+        ]
+        let absorbedEnd = SoundContrast.window(for: 1..<3, in: withEnding, frameDuration: 0.04, frameCount: 25)
+        XCTAssertEqual(absorbedEnd?.before, "open")
+        XCTAssertEqual(absorbedEnd?.after, "")
     }
 }
 
@@ -223,6 +250,29 @@ final class SoundAnchorJudgeTests: XCTestCase {
         XCTAssertTrue(!SoundAnchorJudge.slowListenHeard(["emails", "emailed"], heard: "email", term: "Eimailar", spellings: spellings))
     }
 
+    func testSlowListenAlignedToOccurrenceIgnoresMatchingNeighbor() {
+        let spellings = ["emailer": "Eimailar"]
+        let windowWords = ["open", "emailer", "and", "email", "today"].map { SoundWord(text: $0, start: 0, end: 0) }
+        // Neighbor at index 1 is "emailer", target at index 3 is plain "email": must NOT flip index 3.
+        XCTAssertFalse(SoundAnchorJudge.slowListenHeard(
+            ["open", "emailer", "and", "email", "today"],
+            at: 3..<4,
+            in: windowWords,
+            heard: "email",
+            term: "Eimailar",
+            spellings: spellings
+        ))
+        // When slowed ASR actually hears "emailer" at index 3, it DOES flip index 3.
+        XCTAssertTrue(SoundAnchorJudge.slowListenHeard(
+            ["open", "emailer", "and", "emailer", "today"],
+            at: 3..<4,
+            in: windowWords,
+            heard: "email",
+            term: "Eimailar",
+            spellings: spellings
+        ))
+    }
+
     func testAFixFromAWordAndAnEndingTeachesTheWord() {
         var book = SoundAnchorBook()
         book.learnSaid(heard: "email at", term: "Eimailar", sounds: ["emailer"], margin: 2)
@@ -246,6 +296,26 @@ final class SoundAnchorJudgeTests: XCTestCase {
 
     func testSoundOptionsCoverCommonEndings() {
         XCTAssertTrue(SoundAnchorJudge.soundOptions(heard: "Email", term: "Eimailar") == ["eimailar", "emailer", "emailar", "emaila", "emailor"])
+    }
+
+    func testSoundOptionsOnlyAddEndingsForLostEndingPairs() {
+        XCTAssertEqual(SoundAnchorJudge.soundOptions(heard: "cloud", term: "claude"), ["claude"])
+        XCTAssertEqual(SoundAnchorJudge.soundOptions(heard: "habit", term: "Arhbit"), ["arhbit"])
+        XCTAssertTrue(SoundAnchorJudge.looksLikeLostEnding("Eimailar", of: "email"))
+        XCTAssertTrue(SoundAnchorJudge.looksLikeLostEnding("soundAr", of: "sound"))
+        XCTAssertFalse(SoundAnchorJudge.looksLikeLostEnding("claude", of: "cloud"))
+        XCTAssertFalse(SoundAnchorJudge.looksLikeLostEnding("Arhbit", of: "habit"))
+    }
+
+    func testUtf8RangesRespectWordBoundaries() {
+        let text = "cloudy cloud"
+        let words = [
+            SoundWord(text: "missing", start: 0, end: 0.2),
+            SoundWord(text: "cloud", start: 0.3, end: 0.5),
+        ]
+        let ranges = SoundAnchorJudge.utf8Ranges(of: words, in: text)
+        XCTAssertNil(ranges[0])
+        XCTAssertEqual(ranges[1], 7..<12)
     }
 }
 
@@ -376,5 +446,122 @@ final class SoundAnchorMacTests: XCTestCase {
         learning.remember(samples: [Float](repeating: 0, count: 16_000), inserted: inserted, decisions: [])
         let left = learning.review(inserted: inserted, before: inserted, caret: nil, after: "Open emailer and check.", suggestions: [])
         XCTAssertTrue(left == [EditCorrection(heard: "emailer", corrected: "emailer")])
+    }
+
+    @MainActor func testUntouchedKeptWordsDoNotCreateNewStoredAnchors() {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".json")
+        let learning = SoundAnchorLearning()
+        learning.store = SoundAnchorStore(fileURL: url)
+        learning.dictionaryTargets = { ["claude"] }
+        let inserted = "Deploy to the cloud."
+        let decision = SoundAnchorJudge.Decision(heard: "cloud", term: "claude", margin: -5.2, applied: false)
+        learning.remember(samples: [Float](repeating: 0, count: 16_000), inserted: inserted, decisions: [decision])
+        _ = learning.review(inserted: inserted, before: inserted, caret: nil, after: inserted, suggestions: [])
+        XCTAssertTrue(learning.store.book().isEmpty)
+
+        // Once an anchor actually exists from a fix, kept words do calibrate it.
+        learning.store.update { $0.learnSaid(heard: "cloud", term: "claude", sounds: ["claude"], margin: 1.0) }
+        learning.remember(samples: [Float](repeating: 0, count: 16_000), inserted: inserted, decisions: [decision])
+        _ = learning.review(inserted: inserted, before: inserted, caret: nil, after: inserted, suggestions: [])
+        XCTAssertEqual(learning.store.book().anchor(heard: "cloud", term: "claude")?.notSaid, [-5.2])
+    }
+
+    func testStorePrunesUntaughtKeptOnlyAndSyncsWithActiveTerms() async {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".json")
+        let stale = SoundAnchorBook([
+            SoundAnchor(heard: "cloud", term: "claude", sounds: ["claude", "clouder"], said: [], notSaid: [-6.5, -2.1]),
+            SoundAnchor(heard: "email", term: "Eimailar", sounds: ["emailer"], said: [2.0]),
+            SoundAnchor(heard: "mail", term: "RemovedApp", sounds: ["removedapp"], said: [3.0]),
+            SoundAnchor(heard: "email", term: "emailer", sounds: ["emailer"], said: [2.5]),
+        ])
+        stale.save(to: url)
+
+        let store = SoundAnchorStore(fileURL: url)
+        let loaded = store.book()
+        XCTAssertNil(loaded.anchor(heard: "cloud", term: "claude"))
+        XCTAssertNotNil(loaded.anchor(heard: "email", term: "Eimailar"))
+
+        // Active terms keep Eimailar, drop RemovedApp, keep non-dictionary
+        // lost-ending "emailer", and keep a second everyday-word alias for Eimailar.
+        let book = await store.bookForDictation(terms: [
+            WordBoostTerm(text: "Eimailar", aliases: ["mail"]),
+            WordBoostTerm(text: "claude", aliases: ["cloud"]),
+        ])
+        XCTAssertNotNil(book.anchor(heard: "email", term: "Eimailar"))
+        XCTAssertNotNil(book.anchor(heard: "mail", term: "Eimailar"))
+        XCTAssertEqual(book.anchor(heard: "cloud", term: "claude")?.sounds, ["claude"])
+        XCTAssertNil(book.anchor(heard: "mail", term: "RemovedApp"))
+        XCTAssertNotNil(book.anchor(heard: "email", term: "emailer"))
+
+        // Forgetting one alias keeps other anchors for the same target.
+        store.update { $0.learnSaid(heard: "mail", term: "Eimailar", sounds: ["emailer"], margin: 2.0) }
+        store.forget(heard: "mail", term: "Eimailar")
+        XCTAssertNil(store.book().anchor(heard: "mail", term: "Eimailar"))
+        XCTAssertNotNil(store.book().anchor(heard: "email", term: "Eimailar"))
+    }
+
+    func testFastCtcLogProbsMatchesReferenceAcrossRank3AndRank4Float16AndFloat32() throws {
+        guard #available(macOS 15, *) else { return }
+        let totalFrames = 10
+        let vocabSize = 16
+        let clampedSamples = 80_000
+        let maxSamples = 240_000
+
+        func referenceLogSoftmax(_ logits: [Float]) -> [Float] {
+            let m = logits.max() ?? 0
+            let sumExp = logits.reduce(Float(0)) { $0 + expf($1 - m) }
+            let lse = logf(sumExp)
+            return logits.map { ($0 - m) - lse }
+        }
+
+        // Deterministic synthetic logits
+        var grid: [[Float]] = []
+        for t in 0..<totalFrames {
+            grid.append((0..<vocabSize).map { v in Float(sin(Double(t * 7 + v * 3))) * 4.0 })
+        }
+        let expectedFrames = 4 // ceil(80000 / 24000) = 4
+
+        // Test rank-3 [1, T, V] and rank-4 [1, V, 1, T] in both Float32 and Float16.
+        for dataType: MLMultiArrayDataType in [.float32, .float16] {
+            let rank3 = try MLMultiArray(shape: [1, NSNumber(value: totalFrames), NSNumber(value: vocabSize)], dataType: dataType)
+            let rank4 = try MLMultiArray(shape: [1, NSNumber(value: vocabSize), 1, NSNumber(value: totalFrames)], dataType: dataType)
+            for t in 0..<totalFrames {
+                for v in 0..<vocabSize {
+                    let val = NSNumber(value: grid[t][v])
+                    rank3[[0, NSNumber(value: t), NSNumber(value: v)]] = val
+                    rank4[[0, NSNumber(value: v), 0, NSNumber(value: t)]] = val
+                }
+            }
+
+            let out3 = try FastCtcLogProbs.extractLogProbs(
+                from: rank3, clampedSamples: clampedSamples, maxModelSamples: maxSamples, blankID: vocabSize - 1
+            )
+            let out4 = try FastCtcLogProbs.extractLogProbs(
+                from: rank4, clampedSamples: clampedSamples, maxModelSamples: maxSamples, blankID: vocabSize - 1
+            )
+            XCTAssertEqual(out3.count, expectedFrames)
+            XCTAssertEqual(out4.count, expectedFrames)
+            let tol: Float = dataType == .float16 ? 2e-2 : 1e-5
+            for t in 0..<expectedFrames {
+                let ref = referenceLogSoftmax(grid[t])
+                for v in 0..<vocabSize {
+                    XCTAssertEqual(out3[t][v], ref[v], accuracy: tol)
+                    XCTAssertEqual(out4[t][v], ref[v], accuracy: tol)
+                }
+            }
+        }
+    }
+
+    func testPolishWrappersForwardVocabularyBiasTerms() {
+        final class StubBase: TextProcessor, VocabularyBiasProviding {
+            func process(_ input: TextProcessorInput) async throws -> TextProcessorOutput {
+                TextProcessorOutput(text: input.rawTranscript, changes: [])
+            }
+            func isAvailable() -> Bool { true }
+            func vocabularyBiasTerms() -> [String] { ["Orttaai", "Eimailar"] }
+        }
+        let settings = AppSettings()
+        let wrapped = S1MiniPolishProcessor(baseProcessor: StubBase(), settings: settings)
+        XCTAssertEqual((wrapped as VocabularyBiasProviding).vocabularyBiasTerms(), ["Orttaai", "Eimailar"])
     }
 }

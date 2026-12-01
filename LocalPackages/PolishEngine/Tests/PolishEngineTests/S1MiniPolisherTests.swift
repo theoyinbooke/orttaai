@@ -118,6 +118,36 @@ struct S1MiniPolisherTests {
         #expect(output.generatedTokens > 100)
     }
 
+    @Test("Copy-ahead draft finds matching n-grams monotonically in source tokens")
+    func copyAheadDraftLookup() {
+        let source: [Int32] = [10, 20, 30, 40, 50, 60, 70, 80]
+        var cursor = 0
+        let first = LlamaRunner.copyAheadDraft(after: [10, 20], in: source, cursor: &cursor, maxCount: 4)
+        #expect(first == [30, 40, 50, 60])
+        #expect(cursor == 2)
+        let second = LlamaRunner.copyAheadDraft(after: [10, 20, 30, 40, 50], in: source, cursor: &cursor, maxCount: 4)
+        #expect(second == [60, 70, 80])
+    }
+
+    @Test("Copy-ahead speculative decoding matches standard greedy output on the real S1-mini model",
+          .enabled(if: FileManager.default.fileExists(atPath: S1MiniPolisherTests.localModel)))
+    func copyAheadMatchesGreedyOnRealModel() throws {
+        let runner = try LlamaRunner(path: Self.localModel)
+        let paragraph = """
+            so um the plan for this week is pretty simple we want to get the new onboarding flow out to \
+            everyone by thursday and then spend friday on the bugs that came in from the beta testers uh \
+            the biggest one is the sync issue where notes created on the phone take a few minutes to show \
+            up on the mac and I think that is because the push notification is not waking the app
+            """
+        let prompt = S1MiniPrompt.prompt(for: paragraph)
+        let maxTokens = S1MiniPrompt.maxTokens(for: paragraph)
+        let baseline = try runner.generate(prompt: prompt, maxTokens: maxTokens)
+        let speculative = try runner.generate(prompt: prompt, maxTokens: maxTokens, draftSource: paragraph)
+        #expect(speculative.text == baseline.text)
+        #expect(!speculative.hitLimit)
+        #expect(speculative.generateSeconds < baseline.generateSeconds)
+    }
+
     /// Where Orttaai's model folder keeps S1-mini on this Mac.
     static let localModel = "/Volumes/MyExtSSD/Huggingface/models/superwhisper/s1-mini-GGUF/s1-mini-q4_k_m.gguf"
 }

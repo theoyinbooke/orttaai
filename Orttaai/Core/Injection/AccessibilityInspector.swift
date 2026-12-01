@@ -234,17 +234,22 @@ final class SystemAccessibilityInspector: AccessibilityInspecting, FocusedFieldR
         guard let element = focusedElement(processIdentifier: processIdentifier, policy: .secureFieldCheck) else {
             return .axError
         }
-
-        var details = FocusedElementDetails()
-        details.role = copyStringAttribute(element, kAXRoleAttribute)
-        guard details.role != nil else {
+        guard let values = Self.readMultipleAttributes(
+            element,
+            [kAXRoleAttribute, kAXSubroleAttribute, kAXRoleDescriptionAttribute]
+        ) else {
+            return .axError
+        }
+        guard let role = values[0] as? String else {
             // Role is mandatory for every AX element; failing to read it means
             // the API call itself failed, not that the attribute is absent.
             return .axError
         }
-        details.subrole = copyStringAttribute(element, kAXSubroleAttribute)
-        details.roleDescription = copyStringAttribute(element, kAXRoleDescriptionAttribute)
-        return .value(details)
+        return .value(FocusedElementDetails(
+            role: role,
+            subrole: values[1] as? String,
+            roleDescription: values[2] as? String
+        ))
     }
 
     func focusedElementTextSnapshot(processIdentifier: pid_t?) -> AXInspection<FocusedTextSnapshot> {
@@ -252,37 +257,43 @@ final class SystemAccessibilityInspector: AccessibilityInspecting, FocusedFieldR
             return .axError
         }
 
-        // An unanswered read means the target is hung: report the whole
-        // snapshot as unreadable (inconclusive to callers) instead of paying
-        // another timeout per attribute or judging from a partial read.
-        guard case .value(let value) = readAttribute(element, kAXValueAttribute),
-              case .value(let selectedText) = readAttribute(element, kAXSelectedTextAttribute),
-              case .value(let selectedRange) = readAttribute(element, kAXSelectedTextRangeAttribute) else {
+        // Batch all three attributes in one AX IPC round-trip. An unanswered
+        // read reports the whole snapshot as unreadable (inconclusive).
+        guard let values = Self.readMultipleAttributes(
+            element,
+            [kAXValueAttribute, kAXSelectedTextAttribute, kAXSelectedTextRangeAttribute]
+        ) else {
             return .axError
         }
         return .value(FocusedTextSnapshot(
-            value: value as? String,
-            selectedText: selectedText as? String,
-            selectedRange: Self.textRange(from: selectedRange)
+            value: values[0] as? String,
+            selectedText: values[1] as? String,
+            selectedRange: Self.textRange(from: values[2])
         ))
     }
 
     /// Reads the field's text only after checking it is not a secure field.
     func readFocusedField(processIdentifier: pid_t) -> FocusedFieldRead? {
         guard let element = focusedElement(processIdentifier: processIdentifier, policy: .verification),
-              let role = copyStringAttribute(element, kAXRoleAttribute) else { return nil }
+              let detailValues = Self.readMultipleAttributes(
+                  element,
+                  [kAXRoleAttribute, kAXSubroleAttribute, kAXRoleDescriptionAttribute]
+              ),
+              let role = detailValues[0] as? String else { return nil }
         let details = FocusedElementDetails(
             role: role,
-            subrole: copyStringAttribute(element, kAXSubroleAttribute),
-            roleDescription: copyStringAttribute(element, kAXRoleDescriptionAttribute)
+            subrole: detailValues[1] as? String,
+            roleDescription: detailValues[2] as? String
         )
         var read = FocusedFieldRead(elementID: Int(bitPattern: CFHash(element)), isSecure: true)
         guard TextInjectionService.assessSecureField(.value(details)) != .blocked else { return read }
         read.isSecure = false
-        guard case .value(let value) = readAttribute(element, kAXValueAttribute),
-              case .value(let selectedRange) = readAttribute(element, kAXSelectedTextRangeAttribute) else { return nil }
-        read.text = value as? String
-        read.caretUTF16 = Self.textRange(from: selectedRange).map { $0.location + $0.length }
+        guard let textValues = Self.readMultipleAttributes(
+            element,
+            [kAXValueAttribute, kAXSelectedTextRangeAttribute]
+        ) else { return nil }
+        read.text = textValues[0] as? String
+        read.caretUTF16 = Self.textRange(from: textValues[1]).map { $0.location + $0.length }
         return read
     }
 
@@ -351,30 +362,34 @@ final class SystemAccessibilityInspector: AccessibilityInspecting, FocusedFieldR
     /// asked for.
     func peekSelectedText(processIdentifier: pid_t?) async -> SelectionPeek {
         guard let processIdentifier else { return .nothingSelected }
-        let details: FocusedElementDetails? = await withCheckedContinuation { continuation in
+        return await withCheckedContinuation { continuation in
             switchQueue.async {
-                continuation.resume(returning: Self.backgroundFocusedElement(of: processIdentifier).flatMap { element in
-                    Self.backgroundString(element, kAXRoleAttribute).map { role in
-                        FocusedElementDetails(
-                            role: role,
-                            subrole: Self.backgroundString(element, kAXSubroleAttribute),
-                            roleDescription: Self.backgroundString(element, kAXRoleDescriptionAttribute)
-                        )
-                    }
-                })
+                guard let element = Self.backgroundFocusedElement(of: processIdentifier),
+                      let detailValues = Self.readMultipleAttributes(
+                          element,
+                          [kAXRoleAttribute, kAXSubroleAttribute, kAXRoleDescriptionAttribute]
+                      ),
+                      let role = detailValues[0] as? String else {
+                    continuation.resume(returning: .nothingSelected)
+                    return
+                }
+                let details = FocusedElementDetails(
+                    role: role,
+                    subrole: detailValues[1] as? String,
+                    roleDescription: detailValues[2] as? String
+                )
+                guard TextInjectionService.assessSecureField(.value(details)) != .blocked else {
+                    continuation.resume(returning: .secureField)
+                    return
+                }
+                guard let selected = Self.backgroundString(element, kAXSelectedTextAttribute),
+                      !selected.isEmpty else {
+                    continuation.resume(returning: .nothingSelected)
+                    return
+                }
+                continuation.resume(returning: .selected(selected, isSingleLine: SelectionPeek.isSingleLine(details)))
             }
         }
-        guard let details else { return .nothingSelected }
-        guard TextInjectionService.assessSecureField(.value(details)) != .blocked else { return .secureField }
-        let selected: String? = await withCheckedContinuation { continuation in
-            switchQueue.async {
-                continuation.resume(returning: Self.backgroundFocusedElement(of: processIdentifier).flatMap {
-                    Self.backgroundString($0, kAXSelectedTextAttribute)
-                })
-            }
-        }
-        guard let selected, !selected.isEmpty else { return .nothingSelected }
-        return .selected(selected, isSingleLine: SelectionPeek.isSingleLine(details))
     }
 
     nonisolated private static func backgroundFocusedElement(of processIdentifier: pid_t) -> AXUIElement? {
@@ -458,6 +473,45 @@ final class SystemAccessibilityInspector: AccessibilityInspecting, FocusedFieldR
         let result = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
         if AXTimeoutPolicy.indicatesUnresponsiveTarget(result) { return .unresponsive }
         return .value(result == .success ? value : nil)
+    }
+
+    /// Reads multiple AX attributes in one IPC call. Returns `nil` if the
+    /// target is unresponsive or AX fails; missing/unsupported individual
+    /// attributes map to `nil` elements in the returned array.
+    nonisolated private static func readMultipleAttributes(
+        _ element: AXUIElement,
+        _ attributes: [String]
+    ) -> [AnyObject?]? {
+        var valuesRef: CFArray?
+        let result = AXUIElementCopyMultipleAttributeValues(
+            element,
+            attributes as CFArray,
+            [],
+            &valuesRef
+        )
+        if AXTimeoutPolicy.indicatesUnresponsiveTarget(result) { return nil }
+        guard result == .success, let array = valuesRef as? [AnyObject], array.count == attributes.count else {
+            return nil
+        }
+        var output: [AnyObject?] = []
+        output.reserveCapacity(attributes.count)
+        for item in array {
+            if CFGetTypeID(item) == AXValueGetTypeID() {
+                // swiftlint:disable:next force_cast
+                let axVal = item as! AXValue
+                if AXValueGetType(axVal) == .axError {
+                    var attrError = AXError.success
+                    if AXValueGetValue(axVal, .axError, &attrError),
+                       AXTimeoutPolicy.indicatesUnresponsiveTarget(attrError) {
+                        return nil
+                    }
+                    output.append(nil)
+                    continue
+                }
+            }
+            output.append(item)
+        }
+        return output
     }
 
     private static func textRange(from value: AnyObject?) -> FocusedTextRange? {

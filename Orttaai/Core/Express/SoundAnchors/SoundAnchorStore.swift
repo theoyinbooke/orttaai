@@ -17,8 +17,15 @@ nonisolated final class SoundAnchorStore: @unchecked Sendable {
 
     private let lock = NSLock()
     private var loaded: SoundAnchorBook?
+    private var revision: UInt64 = 0
     /// Express with Word Boost's model is decoding, so the sound can decide.
     private var soundIsListening = false
+
+    var currentRevision: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return revision
+    }
 
     private let fileURL: URL?
 
@@ -33,9 +40,11 @@ nonisolated final class SoundAnchorStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if let loaded { return loaded }
-        let book = SoundAnchorBook.load(from: fileURL)
-        loaded = book
-        return book
+        let raw = SoundAnchorBook.load(from: fileURL)
+        let cleaned = raw.pruningUntaughtKeptOnly()
+        if cleaned != raw { cleaned.save(to: fileURL) }
+        loaded = cleaned
+        return cleaned
     }
 
     /// Changes the taught anchors and saves them.
@@ -43,9 +52,10 @@ nonisolated final class SoundAnchorStore: @unchecked Sendable {
     func update(_ change: (inout SoundAnchorBook) -> Void) -> SoundAnchorBook {
         lock.lock()
         defer { lock.unlock() }
-        var book = loaded ?? SoundAnchorBook.load(from: fileURL)
+        var book = loaded ?? SoundAnchorBook.load(from: fileURL).pruningUntaughtKeptOnly()
         change(&book)
         loaded = book
+        revision &+= 1
         book.save(to: fileURL)
         return book
     }
@@ -53,6 +63,12 @@ nonisolated final class SoundAnchorStore: @unchecked Sendable {
     /// What a word taught goes when it leaves the dictionary.
     func forget(term: String) {
         update { $0.forget(term: term) }
+    }
+
+    /// Forgets one `(heard, term)` anchor when a single dictionary alias is
+    /// disabled, edited, or deleted while other entries still target `term`.
+    func forget(heard: String, term: String) {
+        update { $0.forget(heard: heard, term: term) }
     }
 
     func setSoundIsListening(_ listening: Bool) {
@@ -83,18 +99,28 @@ nonisolated final class SoundAnchorStore: @unchecked Sendable {
     /// everyday word is mapped to. The guesses read the word list, so they
     /// are worked out off the caller's thread (and cached per term).
     func bookForDictation(terms: [WordBoostTerm]) async -> SoundAnchorBook {
-        let taught = book()
+        let activeTargets = Set(terms.map { $0.text.lowercased() })
+        // Keep taught anchors for active dictionary terms, plus learned
+        // lost-ending fixes for words not yet in the dictionary ("emailer").
+        // Anchors whose dictionary word was disabled or deleted elsewhere stop
+        // firing immediately.
+        let taught = SoundAnchorBook(book().anchors.filter { anchor in
+            activeTargets.contains(anchor.term.lowercased())
+                || (!anchor.said.isEmpty && SoundAnchorJudge.isLongerForm(anchor.term, of: anchor.heard))
+        })
         let texts = terms.map(\.text)
         let guesses = await Task.detached(priority: .utility) {
             SoundAnchorGuesses.anchors(for: texts)
         }.value
-        var mapped: [SoundAnchor] = []
+        var combined = taught.anchors
         for term in terms {
             for alias in term.aliases where Self.isEverydayWordPair(source: alias, target: term.text) {
-                mapped.append(SoundAnchor(heard: alias, term: term.text, sounds: SoundAnchorJudge.soundOptions(heard: alias, term: term.text)))
+                let key = SoundAnchorJudge.coreHeard(alias)
+                guard !key.isEmpty,
+                      !combined.contains(where: { $0.heard == key && $0.term.caseInsensitiveCompare(term.text) == .orderedSame }) else { continue }
+                combined.append(SoundAnchor(heard: alias, term: term.text, sounds: SoundAnchorJudge.soundOptions(heard: alias, term: term.text)))
             }
         }
-        let freshGuesses = guesses.filter { guess in !mapped.contains { $0.heard == guess.heard && $0.term == guess.term } }
-        return taught.adding(SoundAnchorBook(mapped + freshGuesses))
+        return SoundAnchorBook(combined).adding(SoundAnchorBook(guesses))
     }
 }

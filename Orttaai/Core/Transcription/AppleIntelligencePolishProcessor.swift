@@ -174,3 +174,9 @@ extension AppleIntelligencePolishProcessor: WordBoostVocabularyProviding {
         (baseProcessor as? WordBoostVocabularyProviding)?.wordBoostTerms() ?? []
     }
 }
+
+extension AppleIntelligencePolishProcessor: VocabularyBiasProviding {
+    func vocabularyBiasTerms() -> [String] {
+        (baseProcessor as? VocabularyBiasProviding)?.vocabularyBiasTerms() ?? []
+    }
+}

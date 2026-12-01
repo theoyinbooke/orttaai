@@ -131,9 +131,10 @@ public actor S1MiniPolisher {
         return ParagraphPolish.polish(text, protecting: protected, deadline: deadline) { paragraph, deadline in
             let output = try runner.generate(
                 prompt: S1MiniPrompt.prompt(for: paragraph),
-                maxTokens: S1MiniPrompt.maxTokens(for: paragraph)
+                maxTokens: S1MiniPrompt.maxTokens(for: paragraph),
+                draftSource: paragraph
             ) { _ in ContinuousClock.now < deadline }
-            return output.cancelled ? nil : output.text
+            return (output.cancelled || output.hitLimit) ? nil : output.text
         }
     }
 }

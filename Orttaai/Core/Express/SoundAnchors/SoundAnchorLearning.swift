@@ -94,15 +94,30 @@ final class SoundAnchorLearning {
         let kept = dictation.decisions.filter {
             !$0.applied && $0.margin < SoundAnchorJudge.slowListenMargin && !changedHeard.contains(SoundContrast.key($0.heard))
         }
+        var updatedStoredAnchors = false
         if !kept.isEmpty || !keptBack.isEmpty {
             store.update { book in
-                for decision in kept { book.learnNotSaid(heard: decision.heard, term: decision.term, margin: decision.margin) }
+                for decision in kept {
+                    // Only calibrate anchors that already exist from a fix or
+                    // fix-back; leaving an ordinary word alone must not create
+                    // a permanent anchor on disk.
+                    if book.learnNotSaid(heard: decision.heard, term: decision.term, margin: decision.margin, createIfMissing: false) {
+                        updatedStoredAnchors = true
+                    }
+                }
                 for back in keptBack {
-                    book.learnNotSaid(heard: back.heard, term: back.term, margin: back.margin)
-                    if let spelled = back.spelled { book.forgetSpelling(spelled, term: back.term) }
+                    if book.learnNotSaid(heard: back.heard, term: back.term, margin: back.margin, createIfMissing: true) {
+                        updatedStoredAnchors = true
+                    }
+                    if let spelled = back.spelled {
+                        book.forgetSpelling(spelled, term: back.term)
+                        updatedStoredAnchors = true
+                    }
                 }
             }
-            Logger.memory.info("Sound anchors: \(kept.count, privacy: .public) kept and \(keptBack.count, privacy: .public) put-back word(s) taught your voice's line")
+            if updatedStoredAnchors {
+                Logger.memory.info("Sound anchors: \(kept.count, privacy: .public) kept and \(keptBack.count, privacy: .public) put-back word(s) taught your voice's line")
+            }
         }
         if !toLearn.isEmpty {
             let samples = dictation.samples
@@ -125,7 +140,7 @@ final class SoundAnchorLearning {
                 await transcription?.refreshSoundAnchors()
             }
         }
-        if !keptBack.isEmpty, toLearn.isEmpty {
+        if updatedStoredAnchors, toLearn.isEmpty {
             let transcription = transcription
             Task { await transcription?.refreshSoundAnchors() }
         }

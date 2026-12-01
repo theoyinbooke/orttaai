@@ -1,6 +1,7 @@
 // SemanticMemoryService.swift
 // Orttaai
 
+import Accelerate
 import CryptoKit
 import Foundation
 import os
@@ -506,6 +507,7 @@ final class SemanticMemoryService: SemanticMemoryServiceProviding {
                 return !embeddedChunkIDs.contains(id)
             }
 
+            let previousModelID = settings.semanticActiveIndexModelID
             var embeddedCount = 0
             do {
                 embeddedCount = try await embed(chunks: chunksToEmbed, using: provider)
@@ -527,7 +529,15 @@ final class SemanticMemoryService: SemanticMemoryServiceProviding {
             }
 
             try databaseManager.dequeueSemanticIndex(transcriptionIDs: transcriptions.compactMap(\.id))
-            let graph = try rebuildGraph(modelID: provider.modelID)
+            let graph: SemanticMemoryGraph
+            if embeddedCount == 0,
+               previousModelID == provider.modelID,
+               let existing = try? databaseManager.fetchSemanticGraph(limitNodes: 180, limitEdges: 360),
+               !existing.nodes.isEmpty {
+                graph = existing
+            } else {
+                graph = try rebuildGraph(modelID: provider.modelID)
+            }
             return SemanticIndexRunResult(
                 sourceCount: transcriptions.count,
                 chunkCount: allChunks.count,
@@ -2716,27 +2726,74 @@ final class SemanticMemoryService: SemanticMemoryServiceProviding {
             nodesByID[nodeID] = node
         }
 
-        // Semantic similarity across the whole indexed corpus (previously only
-        // the first 100 chunks), bounded by keeping each chunk's top matches.
+        // Semantic similarity across the whole indexed corpus, bounded by keeping
+        // each chunk's top matches. When all vectors share one dimension, compute
+        // the full N x N cosine matrix in one AMX-accelerated vDSP_mmul call.
         let comparableChunks = embeddedChunks.filter { vectorsByChunkID[$0.chunkID] != nil }
         let maxNeighborsPerChunk = 3
-        for (leftOffset, left) in comparableChunks.enumerated() {
-            guard let leftVector = vectorsByChunkID[left.chunkID] else { continue }
-            var neighbors: [(chunkID: Int64, score: Double)] = []
-            for right in comparableChunks.dropFirst(leftOffset + 1) {
-                guard let rightVector = vectorsByChunkID[right.chunkID] else { continue }
-                let score = SemanticVectorMath.cosineSimilarity(leftVector, rightVector)
-                guard score >= 0.74 else { continue }
-                neighbors.append((right.chunkID, score))
+        let count = comparableChunks.count
+        if count >= 2,
+           let dim = vectorsByChunkID[comparableChunks[0].chunkID]?.count,
+           dim > 0,
+           comparableChunks.allSatisfy({ vectorsByChunkID[$0.chunkID]?.count == dim }) {
+            var matrix = [Float](repeating: 0, count: count * dim)
+            var validNorm = [Bool](repeating: false, count: count)
+            for i in 0..<count {
+                guard let vec = vectorsByChunkID[comparableChunks[i].chunkID] else { continue }
+                var sumSq: Float = 0
+                vDSP_svesq(vec, 1, &sumSq, vDSP_Length(dim))
+                let norm = sumSq.squareRoot()
+                guard norm > 0 else { continue }
+                validNorm[i] = true
+                var invNorm = 1.0 / norm
+                matrix.withUnsafeMutableBufferPointer { dst in
+                    guard let base = dst.baseAddress else { return }
+                    vDSP_vsmul(vec, 1, &invNorm, base + i * dim, 1, vDSP_Length(dim))
+                }
             }
-            for neighbor in neighbors.sorted(by: { $0.score > $1.score }).prefix(maxNeighborsPerChunk) {
-                upsertEdge(
-                    source: "chunk:\(left.chunkID)",
-                    target: "chunk:\(neighbor.chunkID)",
-                    kind: "semantic",
-                    weight: min(1.0, neighbor.score),
-                    evidence: "Semantic similarity \(Int((neighbor.score * 100).rounded()))%"
-                )
+            var transposed = [Float](repeating: 0, count: dim * count)
+            vDSP_mtrans(matrix, 1, &transposed, 1, vDSP_Length(dim), vDSP_Length(count))
+            var similarity = [Float](repeating: 0, count: count * count)
+            vDSP_mmul(matrix, 1, transposed, 1, &similarity, 1, vDSP_Length(count), vDSP_Length(count), vDSP_Length(dim))
+
+            for leftOffset in 0..<(count - 1) where validNorm[leftOffset] {
+                let left = comparableChunks[leftOffset]
+                let rowBase = leftOffset * count
+                var neighbors: [(chunkID: Int64, score: Double)] = []
+                for rightOffset in (leftOffset + 1)..<count where validNorm[rightOffset] {
+                    let score = Double(similarity[rowBase + rightOffset])
+                    guard score >= 0.74 else { continue }
+                    neighbors.append((comparableChunks[rightOffset].chunkID, score))
+                }
+                for neighbor in neighbors.sorted(by: { $0.score > $1.score }).prefix(maxNeighborsPerChunk) {
+                    upsertEdge(
+                        source: "chunk:\(left.chunkID)",
+                        target: "chunk:\(neighbor.chunkID)",
+                        kind: "semantic",
+                        weight: min(1.0, neighbor.score),
+                        evidence: "Semantic similarity \(Int((neighbor.score * 100).rounded()))%"
+                    )
+                }
+            }
+        } else {
+            for (leftOffset, left) in comparableChunks.enumerated() {
+                guard let leftVector = vectorsByChunkID[left.chunkID] else { continue }
+                var neighbors: [(chunkID: Int64, score: Double)] = []
+                for right in comparableChunks.dropFirst(leftOffset + 1) {
+                    guard let rightVector = vectorsByChunkID[right.chunkID] else { continue }
+                    let score = SemanticVectorMath.cosineSimilarity(leftVector, rightVector)
+                    guard score >= 0.74 else { continue }
+                    neighbors.append((right.chunkID, score))
+                }
+                for neighbor in neighbors.sorted(by: { $0.score > $1.score }).prefix(maxNeighborsPerChunk) {
+                    upsertEdge(
+                        source: "chunk:\(left.chunkID)",
+                        target: "chunk:\(neighbor.chunkID)",
+                        kind: "semantic",
+                        weight: min(1.0, neighbor.score),
+                        evidence: "Semantic similarity \(Int((neighbor.score * 100).rounded()))%"
+                    )
+                }
             }
         }
 

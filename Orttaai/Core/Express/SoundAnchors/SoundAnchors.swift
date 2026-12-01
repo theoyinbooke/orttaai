@@ -167,7 +167,7 @@ nonisolated struct SoundAnchorBook: Codable, Sendable, Equatable {
 
     func anchor(heard: String, term: String) -> SoundAnchor? {
         let key = SoundAnchorJudge.coreHeard(heard)
-        return anchors.first { $0.heard == key && $0.term == term }
+        return anchors.first { $0.heard == key && $0.term.caseInsensitiveCompare(term) == .orderedSame }
     }
 
     /// Whether `term` is ever written for a heard phrase by sound: such a
@@ -195,24 +195,35 @@ nonisolated struct SoundAnchorBook: Codable, Sendable, Equatable {
     }
 
     /// A fix back: you said `heard` where the sound check wrote `term`.
-    /// With no anchor yet (the change came from a starting guess), one is
-    /// made, so the fix back is remembered.
-    mutating func learnNotSaid(heard: String, term: String, margin: Float, at date: Date = Date()) {
+    /// When `createIfMissing` is true (a real fix back from a starting guess),
+    /// an anchor is made so the fix back is remembered. When false (an
+    /// ordinary kept word left untouched), only an existing anchor is updated.
+    @discardableResult
+    mutating func learnNotSaid(
+        heard: String,
+        term: String,
+        margin: Float,
+        createIfMissing: Bool = true,
+        at date: Date = Date()
+    ) -> Bool {
         let key = SoundAnchorJudge.coreHeard(heard)
-        guard !key.isEmpty, !term.isEmpty else { return }
-        if let index = anchors.firstIndex(where: { $0.heard == key && $0.term == term }) {
+        guard !key.isEmpty, !term.isEmpty else { return false }
+        if let index = anchors.firstIndex(where: { $0.heard == key && $0.term.caseInsensitiveCompare(term) == .orderedSame }) {
             anchors[index].learnNotSaid(margin, at: date)
-        } else {
+            return true
+        } else if createIfMissing {
             anchors.append(SoundAnchor(heard: key, term: term, sounds: SoundAnchorJudge.soundOptions(heard: key, term: term), notSaid: [margin], updated: date))
             trim()
+            return true
         }
+        return false
     }
 
     /// A spelling of your word's sound fixed back to what it says ("emailer"
     /// back from Eimailar): never written as your word again.
     mutating func forgetSpelling(_ spelling: String, term: String) {
         let letters = spelling.lowercased().filter { $0.isLetter || $0.isNumber }
-        for index in anchors.indices where anchors[index].term == term && !anchors[index].forgotten.contains(letters) {
+        for index in anchors.indices where anchors[index].term.caseInsensitiveCompare(term) == .orderedSame && !anchors[index].forgotten.contains(letters) {
             anchors[index].forgotten.append(letters)
             anchors[index].sounds.removeAll { $0.lowercased().filter { $0.isLetter || $0.isNumber } == letters }
         }
@@ -221,6 +232,23 @@ nonisolated struct SoundAnchorBook: Codable, Sendable, Equatable {
     /// Forgets every anchor for a word, as when it leaves your Words.
     mutating func forget(term: String) {
         anchors.removeAll { $0.term.lowercased() == term.lowercased() }
+    }
+
+    /// Forgets one `(heard, term)` anchor without removing other anchors for
+    /// the same word.
+    mutating func forget(heard: String, term: String) {
+        let key = SoundAnchorJudge.coreHeard(heard)
+        guard !key.isEmpty else { return }
+        anchors.removeAll { $0.heard == key && $0.term.caseInsensitiveCompare(term) == .orderedSame }
+    }
+
+    /// Drops anchors that were only ever persisted from untouched kept words
+    /// (no fixes to the word and no fix-backs above zero) and carry no real
+    /// learned threshold.
+    func pruningUntaughtKeptOnly() -> SoundAnchorBook {
+        SoundAnchorBook(anchors.filter { anchor in
+            !(anchor.said.isEmpty && anchor.forgotten.isEmpty && anchor.notSaid.allSatisfy { $0 <= 0 })
+        })
     }
 
     private mutating func trim() {

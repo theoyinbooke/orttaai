@@ -1,6 +1,7 @@
 // AudioCaptureService.swift
 // Orttaai
 
+import Accelerate
 import AVFoundation
 import CoreAudio
 import CoreMedia
@@ -168,6 +169,7 @@ final class AudioCaptureService: AudioCapturing {
     private let _currentLevel = OSAllocatedUnfairLock(initialState: Float(0))
     private let tapCallbackCount = OSAllocatedUnfairLock(initialState: UInt64(0))
     private let tapOutputFrameCount = OSAllocatedUnfairLock(initialState: UInt64(0))
+    private let firstFrameSignal = OSAllocatedUnfairLock<DispatchSemaphore?>(initialState: nil)
     private let captureSessionID = OSAllocatedUnfairLock(initialState: UUID())
     private var levelTimer: DispatchSourceTimer?
     private let captureBufferSize: AVAudioFrameCount = 1024
@@ -693,14 +695,18 @@ final class AudioCaptureService: AudioCapturing {
     }
 
     private func waitForInitialTapFrames(after count: UInt64, timeout: TimeInterval) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            let currentCount = tapOutputFrameCount.withLock { $0 }
-            if currentCount > count {
-                return true
-            }
-            Thread.sleep(forTimeInterval: 0.03)
+        if tapOutputFrameCount.withLock({ $0 > count }) {
+            return true
         }
+        let semaphore = DispatchSemaphore(value: 0)
+        firstFrameSignal.withLock { $0 = semaphore }
+        defer { firstFrameSignal.withLock { $0 = nil } }
+
+        // Re-check after arming so a frame arriving right before arming cannot be missed.
+        if tapOutputFrameCount.withLock({ $0 > count }) {
+            return true
+        }
+        _ = semaphore.wait(timeout: .now() + timeout)
         return tapOutputFrameCount.withLock { $0 > count }
     }
 
@@ -768,6 +774,12 @@ final class AudioCaptureService: AudioCapturing {
             tapOutputFrameCount.withLock { count in
                 count += UInt64(frameLength)
             }
+            let waiting = firstFrameSignal.withLock { signal -> DispatchSemaphore? in
+                let current = signal
+                signal = nil
+                return current
+            }
+            waiting?.signal()
         }
         let samples = Array(UnsafeBufferPointer(start: channelData, count: frameLength))
         sampleQueue.async {
@@ -775,11 +787,10 @@ final class AudioCaptureService: AudioCapturing {
         }
 
         // Calculate RMS level from converted mono signal.
-        var sum: Float = 0
-        for i in 0..<frameLength {
-            sum += channelData[i] * channelData[i]
+        var rms: Float = 0
+        if frameLength > 0 {
+            vDSP_rmsqv(channelData, 1, &rms, vDSP_Length(frameLength))
         }
-        let rms = sqrt(sum / Float(max(frameLength, 1)))
         let normalizedLevel = min(rms * 5.0, 1.0)
         _currentLevel.withLock { $0 = normalizedLevel }
     }

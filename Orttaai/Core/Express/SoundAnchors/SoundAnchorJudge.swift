@@ -58,6 +58,32 @@ nonisolated enum SoundAnchorJudge {
         }
     }
 
+    /// The same check aligned to `range` inside `windowWords`, so a matching
+    /// neighbor ("emailer" elsewhere in the 5-word clip) cannot falsely flip
+    /// an ordinary occurrence of `heard`.
+    static func slowListenHeard(
+        _ slowedWords: [String],
+        at range: Range<Int>,
+        in windowWords: [SoundWord],
+        heard: String,
+        term: String,
+        spellings: [String: String]
+    ) -> Bool {
+        if let aligned = SoundContrast.spelling(of: range, in: windowWords, spelled: slowedWords) {
+            return slowListenHeard(SoundContrast.key(aligned), heard: heard, term: term, spellings: spellings)
+        }
+        // Fallback only when no neighbor already matches the target word.
+        let neighborWords = windowWords.enumerated()
+            .filter { !range.contains($0.offset) }
+            .map(\.element.text)
+        guard !slowListenHeard(neighborWords, heard: heard, term: term, spellings: spellings) else { return false }
+        return slowListenHeard(slowedWords, heard: heard, term: term, spellings: spellings)
+    }
+
+    /// Cap per decode so a long dictation repeating an anchored word many
+    /// times never runs dozens of extra slowed ASR passes before pasting.
+    static let maxSlowListenChecksPerDecode = 4
+
     /// Endings a fast word loses: "emailer" said, "email" written.
     static let lostEndings: Set<String> = ["er", "ar", "a", "or", "ah", "ers", "ars"]
 
@@ -68,6 +94,20 @@ nonisolated enum SoundAnchorJudge {
         let core = letters(coreHeard(heard)), spelled = letters(word)
         guard !core.isEmpty, spelled.hasPrefix(core), spelled.count > core.count else { return false }
         return lostEndings.contains(String(spelled.dropFirst(core.count)))
+    }
+
+    /// Whether `term` looks like `heard` with a swallowed ending ("Eimailar"
+    /// or "emailer" for "email", "soundAr" for "sound"), rather than an
+    /// unrelated or same-length word ("claude" for "cloud", "Arhbit" for
+    /// "habit"). Only lost-ending pairs get synthetic `-er/-ar/-a/-or` sound
+    /// options and a slowed-down second listen.
+    static func looksLikeLostEnding(_ term: String, of heard: String) -> Bool {
+        if isLongerForm(term, of: heard) { return true }
+        let base = letters(coreHeard(heard)), target = letters(term)
+        guard !base.isEmpty, target.count > base.count else { return false }
+        return lostEndings.contains { ending in
+            WordBoostGuard.spellingSimilarity(base + ending, target) >= SoundAnchorGuesses.minimumSimilarity
+        }
     }
 
     /// With an everyday ending word taken along ("email at" -> your word),
@@ -86,11 +126,13 @@ nonisolated enum SoundAnchorJudge {
 
     /// Spellings to try when learning how your word sounds, before the CTC
     /// model's own: your word as written, in lower case, split where its
-    /// capitals are, and the heard word with the endings it most often lost.
+    /// capitals are, and—only when `term` looks like `heard` with a lost
+    /// ending—the heard word with the endings it most often lost.
     static func soundOptions(heard: String, term: String) -> [String] {
         let base = coreHeard(heard)
         var seen = Set<String>()
-        return ([term.lowercased(), split(term)] + ["er", "ar", "a", "or"].map { base + $0 })
+        let endings = looksLikeLostEnding(term, of: heard) ? ["er", "ar", "a", "or"].map { base + $0 } : []
+        return ([term.lowercased(), split(term)] + endings)
             .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
@@ -253,16 +295,34 @@ nonisolated enum SoundAnchorJudge {
         text.lowercased().filter { $0.isLetter || $0.isNumber }
     }
 
-    /// Each word's UTF-8 range in `text`, found in order; nil where the text
-    /// doesn't spell the word the same way.
+    /// Each word's UTF-8 range in `text`, found in order on word boundaries;
+    /// nil where the text doesn't spell the word the same way.
     static func utf8Ranges(of words: [SoundWord], in text: String) -> [Range<Int>?] {
         var cursor = text.startIndex
         return words.map { word in
-            guard let found = text.range(of: word.text, range: cursor..<text.endIndex) else { return nil }
-            cursor = found.upperBound
-            let lower = text.utf8.distance(from: text.startIndex, to: found.lowerBound)
-            let upper = text.utf8.distance(from: text.startIndex, to: found.upperBound)
-            return lower..<upper
+            guard !word.text.isEmpty else { return nil }
+            var searchStart = cursor
+            let startsAlnum = word.text.first?.isLetter == true || word.text.first?.isNumber == true
+            let endsAlnum = word.text.last?.isLetter == true || word.text.last?.isNumber == true
+            while let found = text.range(of: word.text, range: searchStart..<text.endIndex) {
+                let leftOK = !startsAlnum || found.lowerBound == text.startIndex || {
+                    let prev = text[text.index(before: found.lowerBound)]
+                    return !(prev.isLetter || prev.isNumber)
+                }()
+                let rightOK = !endsAlnum || found.upperBound == text.endIndex || {
+                    let next = text[found.upperBound]
+                    return !(next.isLetter || next.isNumber)
+                }()
+                if leftOK && rightOK {
+                    cursor = found.upperBound
+                    let lower = text.utf8.distance(from: text.startIndex, to: found.lowerBound)
+                    let upper = text.utf8.distance(from: text.startIndex, to: found.upperBound)
+                    return lower..<upper
+                }
+                guard found.lowerBound < text.endIndex else { break }
+                searchStart = text.index(after: found.lowerBound)
+            }
+            return nil
         }
     }
 }

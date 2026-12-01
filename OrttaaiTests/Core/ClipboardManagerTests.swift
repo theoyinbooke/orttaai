@@ -3,6 +3,7 @@
 
 import XCTest
 import AppKit
+import os
 @testable import Orttaai
 
 final class ClipboardManagerTests: XCTestCase {
@@ -122,5 +123,55 @@ final class ClipboardManagerTests: XCTestCase {
         let saved = await clipboard.save(giveUpAfterMs: ClipboardManager.saveLimitMs)
 
         XCTAssertEqual(saved?.first?.dataByType[.string], Data("kept".utf8))
+    }
+
+    @MainActor
+    func testPrepareSnapshotReusesPrefetchedClipboardWhenUnchanged() async {
+        pasteboard.clearContents()
+        pasteboard.setString("before recording", forType: .string)
+        let readCount = OSAllocatedUnfairLock(initialState: 0)
+        nonisolated(unsafe) let pb = pasteboard!
+        let manager = ClipboardManager(pasteboard: pasteboard, readItems: {
+            readCount.withLock { $0 += 1 }
+            return ClipboardManager.readItems(from: pb)
+        })
+
+        manager.prepareSnapshot()
+        let saved = await manager.save(giveUpAfterMs: ClipboardManager.saveLimitMs)
+
+        XCTAssertEqual(saved?.first?.dataByType[.string], Data("before recording".utf8))
+        XCTAssertEqual(readCount.withLock { $0 }, 1, "save() must reuse the prefetched snapshot without reading again")
+    }
+
+    @MainActor
+    func testPrepareSnapshotInvalidatesWhenPasteboardChangesDuringRecording() async {
+        pasteboard.clearContents()
+        pasteboard.setString("old copy", forType: .string)
+        clipboard.prepareSnapshot()
+        try? await Task.sleep(for: .milliseconds(30))
+
+        pasteboard.clearContents()
+        pasteboard.setString("newer copy", forType: .string)
+        let saved = await clipboard.save(giveUpAfterMs: ClipboardManager.saveLimitMs)
+
+        XCTAssertEqual(saved?.first?.dataByType[.string], Data("newer copy".utf8))
+    }
+
+    @MainActor
+    func testPrepareSnapshotAvoidsSecondTimeoutForUnreachableClipboard() async {
+        let slow = ClipboardManager(pasteboard: pasteboard, readItems: {
+            Thread.sleep(forTimeInterval: 1.5)
+            return []
+        })
+
+        slow.prepareSnapshot(giveUpAfterMs: 80)
+        // Wait for the background prefetch to finish timing out while "speaking".
+        try? await Task.sleep(for: .milliseconds(150))
+
+        let started = ContinuousClock.now
+        let saved = await slow.save(giveUpAfterMs: 500)
+
+        XCTAssertNil(saved)
+        XCTAssertLessThan(started.duration(to: .now), .milliseconds(100), "paste must not pay a second timeout for the same changeCount")
     }
 }

@@ -96,12 +96,13 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
 
     /// - Parameters:
     ///   - contextLength: the context kept loaded, whose memory is held as long as the model is.
-    ///     For S1-mini that's 224 MB at 2,048 tokens, room for a 580-word dictation and its
-    ///     answer; 4,096 held 448 MB for the one dictation in a few hundred that's longer.
+    ///     1,024 tokens covers paragraphs up to ~270 words at roughly half the resident KV memory
+    ///     of 2,048 (~112 MB vs ~224 MB) at identical speed; longer paragraphs use a temporary
+    ///     context up to `maxContextLength`.
     ///   - useGPU: every layer on Metal (the default on a Mac), or the CPU only.
     public init(
         path: String,
-        contextLength: Int = 2_048,
+        contextLength: Int = 1_024,
         maxContextLength: Int = 4_096,
         threads: Int32 = LlamaRunner.defaultThreads,
         useGPU: Bool = true
@@ -161,12 +162,15 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
     }
 
     /// `prompt` is already in the model's chat format: special tokens in it are parsed, and the
-    /// model's own BOS is added when it wants one. `onText` receives each new piece of text
-    /// (whole UTF-8 characters only) and returns false to stop.
+    /// model's own BOS is added when it wants one. `draftSource`, when provided with greedy
+    /// sampling on GPU, enables copy-ahead speculative decoding from the input text (verifying
+    /// up to 6 verbatim lookahead tokens per Metal decode batch with exact greedy acceptance).
+    /// `onText` receives each new piece of text (whole UTF-8 characters only) and returns false to stop.
     public func generate(
         prompt: String,
         maxTokens: Int,
         sampling: Sampling = .greedy,
+        draftSource: String? = nil,
         onText: (String) -> Bool = { _ in true }
     ) throws -> Output {
         let started = Date()
@@ -185,7 +189,8 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
             context = larger
         }
         defer { if context != self.context { llama_free(context) } }
-        llama_memory_clear(llama_get_memory(context), true)
+        let memory = llama_get_memory(context)
+        llama_memory_clear(memory, true)
         let sampler = makeSampler(sampling)
         defer { llama_sampler_free(sampler) }
 
@@ -211,28 +216,137 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
         var hitLimit = true
         var cancelled = false
         var firstToken: TimeInterval?
-        while generated < limit {
-            var token = llama_sampler_sample(sampler, context, -1)
-            if firstToken == nil { firstToken = Date().timeIntervalSince(started) }
-            if llama_vocab_is_eog(vocab, token) {
-                hitLimit = false
-                break
+
+        let sourceTokens: [llama_token]
+        if useGPU, sampling == .greedy, let draftSource, !draftSource.isEmpty {
+            sourceTokens = tokenize(draftSource, addSpecial: false)
+        } else {
+            sourceTokens = []
+        }
+
+        if !sourceTokens.isEmpty {
+            let maxDraft = 6
+            var batch = llama_batch_init(Int32(1 + maxDraft), 0, 1)
+            defer { llama_batch_free(batch) }
+            var curPos = llama_pos(tokens.count)
+            var emittedTokens: [llama_token] = []
+            emittedTokens.reserveCapacity(limit)
+            var sourceCursor = 0
+
+            func emit(_ token: llama_token) {
+                bytes += piece(token)
+                generated += 1
+                emittedTokens.append(token)
+                let ready = Self.completePrefixLength(bytes)
+                if ready > emitted {
+                    let text = String(decoding: bytes[emitted..<ready], as: UTF8.self)
+                    emitted = ready
+                    if !onText(text) {
+                        cancelled = true
+                        hitLimit = false
+                    }
+                }
             }
-            bytes += piece(token)
-            generated += 1
-            // Hand over only complete characters; a multi-byte one can span tokens.
-            let ready = Self.completePrefixLength(bytes)
-            if ready > emitted {
-                let text = String(decoding: bytes[emitted..<ready], as: UTF8.self)
-                emitted = ready
-                if !onText(text) {
-                    cancelled = true
+
+            var nextToken = llama_sampler_sample(sampler, context, -1)
+            firstToken = Date().timeIntervalSince(started)
+
+            while generated < limit {
+                if llama_vocab_is_eog(vocab, nextToken) {
                     hitLimit = false
                     break
                 }
+                emit(nextToken)
+                if cancelled || generated >= limit { break }
+
+                let remainingOutput = limit - generated
+                let remainingContext = max(0, length - Int(curPos) - 1)
+                let draftBudget = min(maxDraft, remainingOutput, remainingContext)
+                let draft = Self.copyAheadDraft(
+                    after: emittedTokens,
+                    in: sourceTokens,
+                    cursor: &sourceCursor,
+                    maxCount: draftBudget
+                )
+
+                // Batch [nextToken, draft[0], ..., draft[k-1]] with logits at every position.
+                let batchCount = 1 + draft.count
+                batch.n_tokens = Int32(batchCount)
+                batch.token[0] = nextToken
+                batch.pos[0] = curPos
+                batch.n_seq_id[0] = 1
+                batch.seq_id[0]![0] = 0
+                batch.logits[0] = 1
+                for i in 0..<draft.count {
+                    let idx = i + 1
+                    batch.token[idx] = draft[i]
+                    batch.pos[idx] = curPos + llama_pos(idx)
+                    batch.n_seq_id[idx] = 1
+                    batch.seq_id[idx]![0] = 0
+                    batch.logits[idx] = 1
+                }
+
+                let status = llama_decode(context, batch)
+                guard status == 0 else { throw Failure.decodeFailed(status) }
+
+                var verified = 0
+                var finishedEarly = false
+                while verified < draft.count {
+                    let predicted = llama_sampler_sample(sampler, context, Int32(verified))
+                    if predicted == draft[verified] {
+                        if llama_vocab_is_eog(vocab, predicted) {
+                            hitLimit = false
+                            finishedEarly = true
+                            break
+                        }
+                        emit(predicted)
+                        verified += 1
+                        if cancelled || generated >= limit {
+                            finishedEarly = true
+                            break
+                        }
+                    } else {
+                        // Mismatch at draft[verified]: keep KV up to curPos + verified, drop the rest.
+                        let keepEnd = curPos + llama_pos(verified + 1)
+                        _ = llama_memory_seq_rm(memory, 0, keepEnd, -1)
+                        curPos = keepEnd
+                        nextToken = predicted
+                        finishedEarly = true
+                        break
+                    }
+                }
+                if finishedEarly {
+                    if cancelled || !hitLimit || generated >= limit { break }
+                    continue
+                }
+                // All drafted tokens matched; sample the bonus token after the last draft position.
+                curPos += llama_pos(batchCount)
+                nextToken = llama_sampler_sample(sampler, context, Int32(draft.count))
             }
-            let status = llama_decode(context, llama_batch_get_one(&token, 1))
-            guard status == 0 else { throw Failure.decodeFailed(status) }
+        } else {
+            while generated < limit {
+                var token = llama_sampler_sample(sampler, context, -1)
+                if firstToken == nil { firstToken = Date().timeIntervalSince(started) }
+                if llama_vocab_is_eog(vocab, token) {
+                    hitLimit = false
+                    break
+                }
+                bytes += piece(token)
+                generated += 1
+                // Hand over only complete characters; a multi-byte one can span tokens.
+                let ready = Self.completePrefixLength(bytes)
+                if ready > emitted {
+                    let text = String(decoding: bytes[emitted..<ready], as: UTF8.self)
+                    emitted = ready
+                    if !onText(text) {
+                        cancelled = true
+                        hitLimit = false
+                        break
+                    }
+                }
+                let status = llama_decode(context, llama_batch_get_one(&token, 1))
+                guard status == 0 else { throw Failure.decodeFailed(status) }
+            }
         }
         if !cancelled, emitted < bytes.count {
             _ = onText(String(decoding: bytes[emitted...], as: UTF8.self))
@@ -250,15 +364,56 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
         )
     }
 
+    /// Finds the longest recent n-gram match of `emitted` in `source` (preferring
+    /// positions at or after `cursor`, since polish progresses left-to-right) and
+    /// returns up to `maxCount` following tokens as a speculative draft.
+    static func copyAheadDraft(
+        after emitted: [llama_token],
+        in source: [llama_token],
+        cursor: inout Int,
+        maxCount: Int
+    ) -> [llama_token] {
+        guard maxCount > 0, !emitted.isEmpty, source.count >= 2 else { return [] }
+        let maxN = min(3, emitted.count)
+        let searchRanges: [Range<Int>] = cursor > 0 && cursor < source.count
+            ? [cursor..<source.count, 0..<cursor]
+            : [0..<source.count]
+
+        for n in stride(from: maxN, through: 1, by: -1) {
+            let needleStart = emitted.count - n
+            for range in searchRanges {
+                let start = max(range.lowerBound, n - 1)
+                let end = min(range.upperBound, source.count - 1)
+                guard start < end else { continue }
+                for matchEnd in start..<end {
+                    var matched = true
+                    for offset in 0..<n {
+                        if source[matchEnd - n + 1 + offset] != emitted[needleStart + offset] {
+                            matched = false
+                            break
+                        }
+                    }
+                    if matched {
+                        let draftStart = matchEnd + 1
+                        let draftEnd = min(source.count, draftStart + maxCount)
+                        cursor = draftStart
+                        return Array(source[draftStart..<draftEnd])
+                    }
+                }
+            }
+        }
+        return []
+    }
+
     /// Token count for `text` as the model reads it.
     public func tokenCount(_ text: String) -> Int {
         tokenize(text).count
     }
 
-    private func tokenize(_ text: String) -> [llama_token] {
+    private func tokenize(_ text: String, addSpecial: Bool = true) -> [llama_token] {
         let length = Int32(text.utf8.count)
         var tokens = [llama_token](repeating: 0, count: Int(length) + 8)
-        let count = llama_tokenize(vocab, text, length, &tokens, Int32(tokens.count), true, true)
+        let count = llama_tokenize(vocab, text, length, &tokens, Int32(tokens.count), addSpecial, addSpecial)
         guard count >= 0 else { return [] }
         return Array(tokens.prefix(Int(count)))
     }

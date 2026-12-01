@@ -48,8 +48,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private let recordingStopCue = NSSound.Name("Pop")
     private let errorCue = NSSound.Name("Funk")
     private let handsFreeCue = NSSound.Name("Tink")
-    private var handsFreeCueSound: NSSound?
-    private var activeCueSound: NSSound?
+    private let soundCuePlayer = SoundCuePlayer()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // A macOS unit-test bundle runs inside an Orttaai app host. Starting
@@ -582,13 +581,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if modifierTapMonitor.start() { return }
 
         rightOptionRetryTask = Task { @MainActor [weak self] in
+            var delaySeconds = 2
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
+                try? await Task.sleep(for: .seconds(delaySeconds))
                 guard let self, !Task.isCancelled else { return }
                 if self.modifierTapMonitor.start() {
                     self.rightOptionRetryTask = nil
                     return
                 }
+                delaySeconds = min(30, delaySeconds * 2)
             }
         }
     }
@@ -1070,19 +1071,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// Says a tap took: the keys can be let go. Plays alongside the start
     /// cue rather than cutting it off.
     private func playHandsFreeCue() {
-        guard let sound = NSSound(named: handsFreeCue) else { return }
-        handsFreeCueSound?.stop()
-        handsFreeCueSound = sound
-        sound.volume = 0.35
-        sound.play()
+        soundCuePlayer.play(named: handsFreeCue, volume: 0.35, concurrentChannel: true)
     }
 
     private func playSoundCue(named cue: NSSound.Name, volume: Float) {
-        guard let sound = NSSound(named: cue) else { return }
-        activeCueSound?.stop()
-        activeCueSound = sound
-        sound.volume = volume
-        sound.play()
+        soundCuePlayer.play(named: cue, volume: volume, concurrentChannel: false)
     }
 
     private func currentPushToTalkLabel() -> String {
@@ -1131,5 +1124,38 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         return "Key \(key.rawValue)"
+    }
+}
+
+/// Plays short dictation audio cues off the main thread using cached `NSSound`
+/// instances so opening CoreAudio output never stalls key-down or key-up.
+private final class SoundCuePlayer: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.orttaai.sound-cues", qos: .userInteractive)
+    private var cached: [NSSound.Name: NSSound] = [:]
+    private var primary: NSSound?
+    private var secondary: NSSound?
+
+    func play(named name: NSSound.Name, volume: Float, concurrentChannel: Bool) {
+        queue.async { [self] in
+            let template: NSSound
+            if let existing = cached[name] {
+                template = existing
+            } else if let loaded = NSSound(named: name) {
+                cached[name] = loaded
+                template = loaded
+            } else {
+                return
+            }
+            guard let instance = template.copy() as? NSSound else { return }
+            if concurrentChannel {
+                secondary?.stop()
+                secondary = instance
+            } else {
+                primary?.stop()
+                primary = instance
+            }
+            instance.volume = volume
+            instance.play()
+        }
     }
 }

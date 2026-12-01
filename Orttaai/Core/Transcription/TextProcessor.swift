@@ -37,10 +37,19 @@ protocol VocabularyBiasProviding {
 }
 
 final class RuleBasedTextProcessor: TextProcessor, VocabularyBiasProviding {
+    private struct CompiledDictionaryRule {
+        let entry: DictionaryEntry
+        let source: String
+        let regex: NSRegularExpression
+        let escapedTarget: String
+    }
+
     private let databaseManager: DatabaseManager
     private let settings: AppSettings
     private var cachedDictionaryEntries: [DictionaryEntry] = []
+    private var cachedCompiledDictionaryRules: [CompiledDictionaryRule] = []
     private var cachedSnippetEntries: [SnippetEntry] = []
+    private var cachedSnippetsByKey: [String: SnippetEntry] = [:]
     /// Built lazily from the dictionary targets and dropped with them, so
     /// the per-target caches are recomputed only when the dictionary changes.
     private var cachedFuzzyMatcher: FuzzyDictionaryMatcher?
@@ -171,6 +180,12 @@ final class RuleBasedTextProcessor: TextProcessor, VocabularyBiasProviding {
         if memoryCacheIsDirty {
             cachedDictionaryEntries = try databaseManager.fetchDictionaryEntries(includeInactive: false)
             cachedSnippetEntries = try databaseManager.fetchSnippetEntries(includeInactive: false)
+            cachedCompiledDictionaryRules = Self.compileDictionaryRules(cachedDictionaryEntries)
+            var snippetMap: [String: SnippetEntry] = [:]
+            for snippet in cachedSnippetEntries where snippet.isActive {
+                snippetMap[snippet.normalizedTrigger] = snippet
+            }
+            cachedSnippetsByKey = snippetMap
             cachedFuzzyMatcher = nil
             memoryCacheIsDirty = false
         }
@@ -178,6 +193,29 @@ final class RuleBasedTextProcessor: TextProcessor, VocabularyBiasProviding {
             dictionaryEntries: cachedDictionaryEntries,
             snippetEntries: cachedSnippetEntries
         )
+    }
+
+    private static func compileDictionaryRules(_ entries: [DictionaryEntry]) -> [CompiledDictionaryRule] {
+        let ordered = entries.filter(\.isActive).sorted { lhs, rhs in
+            if lhs.source.count == rhs.source.count {
+                return lhs.source < rhs.source
+            }
+            return lhs.source.count > rhs.source.count
+        }
+        return ordered.compactMap { entry in
+            let source = entry.source.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !source.isEmpty else { return nil }
+            let escapedSource = NSRegularExpression.escapedPattern(for: source)
+            let pattern = "(?<![\\p{L}\\p{N}_])\(escapedSource)(?![\\p{L}\\p{N}_])"
+            let regexOptions: NSRegularExpression.Options = entry.isCaseSensitive ? [] : [.caseInsensitive]
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: regexOptions) else { return nil }
+            return CompiledDictionaryRule(
+                entry: entry,
+                source: source,
+                regex: regex,
+                escapedTarget: NSRegularExpression.escapedTemplate(for: entry.target)
+            )
+        }
     }
 
     private func fuzzyMatcher(for entries: [DictionaryEntry]) -> FuzzyDictionaryMatcher {
@@ -195,34 +233,22 @@ final class RuleBasedTextProcessor: TextProcessor, VocabularyBiasProviding {
         var changes: [String] = []
         var appliedEntryIDs: [Int64] = []
 
-        let orderedEntries = entries.sorted { lhs, rhs in
-            if lhs.source.count == rhs.source.count {
-                return lhs.source < rhs.source
-            }
-            return lhs.source.count > rhs.source.count
-        }
-
-        for entry in orderedEntries where entry.isActive {
-            let source = entry.source.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !source.isEmpty else { continue }
+        let compiledRules = entries.isEmpty ? [] : cachedCompiledDictionaryRules
+        for rule in compiledRules {
+            let entry = rule.entry
             // "email" -> Eimailar as a text rule rewrote every "email" you
             // said; with Express listening, the sound decides each one.
-            guard !SoundAnchorStore.shared.decidesBySound(source: source, target: entry.target) else { continue }
+            guard !SoundAnchorStore.shared.decidesBySound(source: rule.source, target: entry.target) else { continue }
 
-            let escapedSource = NSRegularExpression.escapedPattern(for: source)
-            let pattern = "(?<![\\p{L}\\p{N}_])\(escapedSource)(?![\\p{L}\\p{N}_])"
-            let regexOptions: NSRegularExpression.Options = entry.isCaseSensitive ? [] : [.caseInsensitive]
-
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: regexOptions) else { continue }
             let searchRange = NSRange(transformedText.startIndex..<transformedText.endIndex, in: transformedText)
-            let matchCount = regex.numberOfMatches(in: transformedText, options: [], range: searchRange)
+            let matchCount = rule.regex.numberOfMatches(in: transformedText, options: [], range: searchRange)
             guard matchCount > 0 else { continue }
 
-            transformedText = regex.stringByReplacingMatches(
+            transformedText = rule.regex.stringByReplacingMatches(
                 in: transformedText,
                 options: [],
                 range: searchRange,
-                withTemplate: entry.target
+                withTemplate: rule.escapedTarget
             )
             changes.append("Dictionary: '\(entry.source)' -> '\(entry.target)' (\(matchCount)x)")
 
@@ -240,11 +266,7 @@ final class RuleBasedTextProcessor: TextProcessor, VocabularyBiasProviding {
         let normalizedInput = PersonalMemoryNormalizer.normalizedKey(text)
         guard !normalizedInput.isEmpty else { return nil }
 
-        let activeSnippets = snippets.filter(\.isActive)
-        var byTrigger: [String: SnippetEntry] = [:]
-        for snippet in activeSnippets {
-            byTrigger[snippet.normalizedTrigger] = snippet
-        }
+        let byTrigger = snippets.isEmpty ? [:] : cachedSnippetsByKey
 
         if let exactMatch = byTrigger[normalizedInput] {
             return exactMatch
