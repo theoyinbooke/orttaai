@@ -795,16 +795,43 @@ nonisolated enum FastCtcLogProbs {
                 }
             }
             vDSP_mtrans(transposed, 1, &flat, 1, vDSP_Length(clampedFrames), vDSP_Length(vocabSize))
+        } else if dataType == .float16 {
+            // General strided Float16 fallback: gather UInt16 bits and convert in bulk
+            // via vImage so this builds identically on both arm64 and x86_64 macOS.
+            let totalCount = flat.count
+            let src16 = rawPtr.assumingMemoryBound(to: UInt16.self)
+            var gathered = [UInt16](repeating: 0, count: totalCount)
+            for t in 0..<clampedFrames {
+                let rowOffset = t * vocabSize
+                for v in 0..<vocabSize {
+                    gathered[rowOffset + v] = src16[t * tStride + v * vStride]
+                }
+            }
+            gathered.withUnsafeMutableBytes { srcBytes in
+                flat.withUnsafeMutableBytes { dstBytes in
+                    guard let srcBase = srcBytes.baseAddress, let dstBase = dstBytes.baseAddress else { return }
+                    var src = vImage_Buffer(
+                        data: srcBase,
+                        height: 1,
+                        width: vImagePixelCount(totalCount),
+                        rowBytes: totalCount * MemoryLayout<UInt16>.stride
+                    )
+                    var dst = vImage_Buffer(
+                        data: dstBase,
+                        height: 1,
+                        width: vImagePixelCount(totalCount),
+                        rowBytes: totalCount * MemoryLayout<Float>.stride
+                    )
+                    vImageConvert_Planar16FtoPlanarF(&src, &dst, vImage_Flags(kvImageNoFlags))
+                }
+            }
         } else {
-            // General strided fallback (still avoids NSNumber index arrays for f16/f32).
+            // General strided fallback for Float32 or other MLMultiArray types.
             for t in 0..<clampedFrames {
                 let rowOffset = t * vocabSize
                 for v in 0..<vocabSize {
                     let elemIndex = t * tStride + v * vStride
                     switch dataType {
-                    case .float16:
-                        let bits = rawPtr.assumingMemoryBound(to: Float16.self)[elemIndex]
-                        flat[rowOffset + v] = Float(bits)
                     case .float32:
                         flat[rowOffset + v] = rawPtr.assumingMemoryBound(to: Float.self)[elemIndex]
                     default:
