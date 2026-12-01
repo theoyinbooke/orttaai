@@ -39,6 +39,26 @@ nonisolated enum WhatsNewCatalog {
     static let maxDetailLength = 140
 
     static let releases: [WhatsNewRelease] = [
+        WhatsNewRelease(version: "1.23.1", items: [
+            WhatsNewItem(
+                id: "1.23.1-faster-finish",
+                title: "Faster from stop to paste",
+                detail: "Word Boost, S1-mini polish, and clipboard prep run faster on Apple Silicon, cutting wait times and memory use.",
+                art: .symbol("bolt.fill")
+            ),
+            WhatsNewItem(
+                id: "1.23.1-sound-anchors-stability",
+                title: "Steadier sound anchors",
+                detail: "Fixed a crash when a learned word ends a dictation and cleaned up stale entries so only your real fixes stay.",
+                art: .symbol("waveform")
+            ),
+            WhatsNewItem(
+                id: "1.23.1-smoother-paste",
+                title: "No pauses at paste time",
+                detail: "Your clipboard is saved while you speak, so slow Universal Clipboard items and sound cues never hold up a paste.",
+                art: .symbol("doc.on.clipboard")
+            ),
+        ]),
         WhatsNewRelease(version: "1.23.0", items: [
             WhatsNewItem(
                 id: "1.23-sound-anchors",
