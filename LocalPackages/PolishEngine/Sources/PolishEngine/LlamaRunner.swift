@@ -65,6 +65,11 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
     private let vocab: OpaquePointer
     private let threads: Int32
     private let useGPU: Bool
+    /// Prompt tokens currently resident in `self.context`'s KV cache, used to
+    /// skip re-prefilling shared prefixes (such as S1-mini's constant system +
+    /// control header or multi-turn chat history).
+    private var cachedTokens: [llama_token] = []
+    private var pieceBuffer = [CChar](repeating: 0, count: 64)
     /// Tokens the context kept loaded holds: prompt and answer together.
     public let contextLength: Int
     /// A prompt and answer that need more than `contextLength` get a context
@@ -157,6 +162,24 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
         contextParams.n_threads_batch = threads
         contextParams.offload_kqv = useGPU
         contextParams.op_offload = useGPU
+        if useGPU {
+            contextParams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
+            contextParams.type_k = GGML_TYPE_Q8_0
+            contextParams.type_v = GGML_TYPE_Q8_0
+            contextParams.no_perf = true
+            if let ctx = llama_init_from_model(model, contextParams) {
+                return ctx
+            }
+            // Fall back to F16 KV cache if a model architecture rejects Q8_0 KV.
+            contextParams = llama_context_default_params()
+            contextParams.n_ctx = UInt32(length)
+            contextParams.n_batch = 512
+            contextParams.n_ubatch = 512
+            contextParams.n_threads = threads
+            contextParams.n_threads_batch = threads
+            contextParams.offload_kqv = true
+            contextParams.op_offload = true
+        }
         contextParams.no_perf = true
         return llama_init_from_model(model, contextParams)
     }
@@ -189,8 +212,8 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
             context = larger
         }
         defer { if context != self.context { llama_free(context) } }
+        let usingResidentContext = (context == self.context)
         let memory = llama_get_memory(context)
-        llama_memory_clear(memory, true)
         let sampler = makeSampler(sampling)
         defer { llama_sampler_free(sampler) }
 
@@ -199,6 +222,24 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
         let limit = min(maxTokens, room)
 
         var offset = 0
+        if usingResidentContext, !cachedTokens.isEmpty {
+            // Keep at least one prompt token to decode so logits exist at `-1`.
+            let maxReusable = min(cachedTokens.count, tokens.count - 1)
+            var lcp = 0
+            while lcp < maxReusable, cachedTokens[lcp] == tokens[lcp] {
+                lcp += 1
+            }
+            cachedTokens = []
+            if lcp > 0, llama_memory_seq_rm(memory, 0, llama_pos(lcp), -1) {
+                offset = lcp
+            } else {
+                llama_memory_clear(memory, false)
+            }
+        } else {
+            if usingResidentContext { cachedTokens = [] }
+            llama_memory_clear(memory, false)
+        }
+
         while offset < tokens.count {
             let count = min(512, tokens.count - offset)
             let status = tokens.withUnsafeMutableBufferPointer { buffer in
@@ -206,6 +247,9 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
             }
             guard status == 0 else { throw Failure.decodeFailed(status) }
             offset += count
+        }
+        if usingResidentContext {
+            cachedTokens = tokens
         }
         let prefillSeconds = Date().timeIntervalSince(started)
 
@@ -287,7 +331,10 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
                 }
 
                 let status = llama_decode(context, batch)
-                guard status == 0 else { throw Failure.decodeFailed(status) }
+                guard status == 0 else {
+                    if usingResidentContext { cachedTokens = [] }
+                    throw Failure.decodeFailed(status)
+                }
 
                 var verified = 0
                 var finishedEarly = false
@@ -345,7 +392,10 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
                     }
                 }
                 let status = llama_decode(context, llama_batch_get_one(&token, 1))
-                guard status == 0 else { throw Failure.decodeFailed(status) }
+                guard status == 0 else {
+                    if usingResidentContext { cachedTokens = [] }
+                    throw Failure.decodeFailed(status)
+                }
             }
         }
         if !cancelled, emitted < bytes.count {
@@ -419,13 +469,16 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
     }
 
     private func piece(_ token: llama_token) -> [UInt8] {
-        var buffer = [CChar](repeating: 0, count: 64)
-        var count = llama_token_to_piece(vocab, token, &buffer, Int32(buffer.count), 0, false)
+        var count = llama_token_to_piece(vocab, token, &pieceBuffer, Int32(pieceBuffer.count), 0, false)
         if count < 0 {
-            buffer = [CChar](repeating: 0, count: Int(-count))
-            count = llama_token_to_piece(vocab, token, &buffer, Int32(buffer.count), 0, false)
+            pieceBuffer = [CChar](repeating: 0, count: Int(-count))
+            count = llama_token_to_piece(vocab, token, &pieceBuffer, Int32(pieceBuffer.count), 0, false)
         }
-        return buffer.prefix(Int(max(count, 0))).map { UInt8(bitPattern: $0) }
+        let n = Int(max(count, 0))
+        guard n > 0 else { return [] }
+        return pieceBuffer.withUnsafeBytes { raw in
+            Array(raw.prefix(n))
+        }
     }
 
     private func makeSampler(_ sampling: Sampling) -> UnsafeMutablePointer<llama_sampler> {

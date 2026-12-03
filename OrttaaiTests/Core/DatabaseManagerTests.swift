@@ -407,6 +407,42 @@ final class DatabaseManagerTests: XCTestCase {
         XCTAssertEqual(try manager.fetchAllTranscriptions().map(\.text), ["Fresh start."])
     }
 
+    func testSharedFileQueueEnablesWALAndSupportsOnlineBackup() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("orttaai.db")
+        let backupDir = folder.appendingPathComponent("Backups", isDirectory: true)
+
+        let manager = try DatabaseManager(sharedFileAt: file)
+        let (journalMode, synchronous) = try manager.dbQueue.read { db in
+            (
+                try String.fetchOne(db, sql: "PRAGMA journal_mode")?.lowercased(),
+                try Int.fetchOne(db, sql: "PRAGMA synchronous")
+            )
+        }
+        XCTAssertEqual(journalMode, "wal")
+        XCTAssertEqual(synchronous, 1, "WAL mode should use synchronous = NORMAL (1)")
+
+        try manager.saveTranscription(
+            text: "Saved through WAL.",
+            appName: "Notes",
+            recordingMs: 800,
+            processingMs: 40,
+            modelId: "fluid-speech-mini"
+        )
+        let backupURL = try XCTUnwrap(
+            DatabaseManager.backupDatabase(
+                at: file,
+                using: manager.dbQueue,
+                backupDirectoryURL: backupDir,
+                reason: "wal-test"
+            )
+        )
+        let restored = try DatabaseManager(dbQueue: try DatabaseQueue(path: backupURL.path))
+        XCTAssertEqual(try restored.fetchAllTranscriptions().map(\.text), ["Saved through WAL."])
+    }
+
     func testRejectedOrKnownPairsAreNotSuggestedAgain() throws {
         let draft = LearningSuggestionDraft(
             type: .dictionary,

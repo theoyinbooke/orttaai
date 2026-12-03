@@ -213,7 +213,14 @@ final class MockTextProcessor: TextProcessor, VocabularyBiasProviding {
 final class MockInjectionService: TextInjecting {
     var mockResult: InjectionResult = .success(method: .paste)
     var onInject: ((String) -> Void)?
+    var onFlushPendingRestore: (() async -> Void)?
+    private(set) var flushCallCount = 0
     private(set) var injectedTexts: [String] = []
+
+    func flushPendingClipboardRestore() async {
+        flushCallCount += 1
+        await onFlushPendingRestore?()
+    }
 
     func inject(text: String, targetApp: NSRunningApplication? = nil) async -> InjectionResult {
         onInject?(text)
@@ -2506,6 +2513,29 @@ final class DictationCoordinatorTests: XCTestCase {
         }
         XCTAssertTrue(recording)
         XCTAssertTrue(coordinator.isHandsFreeRecording, "The deferred tap must promote the edit recording to hands-free")
+        coordinator.stopRecording()
+    }
+
+    @MainActor
+    func testEditCommandFlushesPendingClipboardRestoreBeforeCapturingSelection() async {
+        settings.editCommandsEnabled = true
+        selectionCapture.result = CapturedSelection(text: "selected text", method: .axRead)
+
+        var captureSawFlushed = false
+        injectionService.onFlushPendingRestore = { [weak self] in
+            guard let self else { return }
+            // Must run BEFORE SelectionCaptureService touches Cmd+C/pasteboard.
+            captureSawFlushed = (self.selectionCapture.captureCallCount == 0)
+        }
+
+        coordinator.handleEditHotkeyDown()
+        let recording = await waitUntil {
+            if case .recording = self.coordinator.state { return true }
+            return false
+        }
+        XCTAssertTrue(recording)
+        XCTAssertEqual(injectionService.flushCallCount, 1)
+        XCTAssertTrue(captureSawFlushed, "flushPendingClipboardRestore must complete before captureSelection runs")
         coordinator.stopRecording()
     }
 

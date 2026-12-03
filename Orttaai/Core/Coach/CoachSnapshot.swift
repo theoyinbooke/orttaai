@@ -94,6 +94,29 @@ nonisolated struct CoachSnapshot: Sendable, Equatable {
     var todaysSkill: CoachSkill = CoachSkill.all[0]
     var todaysKind: CoachRepKind = .drill
 
+    /// Exclude `builtAt` so background refreshes that produce identical Coach
+    /// data do not force unnecessary full-tree SwiftUI redraws.
+    static func == (lhs: CoachSnapshot, rhs: CoachSnapshot) -> Bool {
+        lhs.dictations == rhs.dictations
+            && lhs.shapes == rhs.shapes
+            && lhs.allShape == rhs.allShape
+            && lhs.recentByMode == rhs.recentByMode
+            && lhs.focus == rhs.focus
+            && lhs.suggestions == rhs.suggestions
+            && lhs.week == rhs.week
+            && lhs.dictationsThisWeek == rhs.dictationsThisWeek
+            && lhs.wordsThisWeek == rhs.wordsThisWeek
+            && lhs.habits == rhs.habits
+            && lhs.caught == rhs.caught
+            && lhs.apps == rhs.apps
+            && lhs.firstDictationAt == rhs.firstDictationAt
+            && lhs.skillProgress == rhs.skillProgress
+            && lhs.repDays == rhs.repDays
+            && lhs.repsThisWeek == rhs.repsThisWeek
+            && lhs.todaysSkill == rhs.todaysSkill
+            && lhs.todaysKind == rhs.todaysKind
+    }
+
     func shape(for mode: CoachMode?) -> CoachShape {
         mode.flatMap { shapes[$0] } ?? allShape
     }

@@ -122,4 +122,26 @@ struct ConversationTests {
         for _ in 0..<5 { if detector.feed(level: 0.6, at: time) == .started { started = true }; time += 0.1 }
         #expect(started)
     }
+
+    @Test func inlineMoodTagIsExtractedAndStrippedDuringStreaming() {
+        let extracted = CoachPartnerPrompt.extractMood(from: "Fine, let's cut the extra scope.\n[agreed]")
+        #expect(extracted.text == "Fine, let's cut the extra scope.")
+        #expect(extracted.mood == .agreed)
+
+        let noMood = CoachPartnerPrompt.extractMood(from: "That still leaves Friday tight.")
+        #expect(noMood.text == "That still leaves Friday tight.")
+        #expect(noMood.mood == nil)
+
+        #expect(CoachPartnerPrompt.strippingStreamingMoodTag("Sounds fair.\n[weigh") == "Sounds fair.")
+        #expect(CoachPartnerPrompt.strippingStreamingMoodTag("Sounds fair.\n[") == "Sounds fair.")
+        #expect(CoachPartnerPrompt.strippingStreamingMoodTag("Sounds fair.\n[pushing]") == "Sounds fair.")
+        // Unrelated brackets stay untouched.
+        #expect(CoachPartnerPrompt.strippingStreamingMoodTag("See item [3] on the list.") == "See item [3] on the list.")
+    }
+
+    @Test func sentenceStreamHandlesUnicodeAndMoodBracketWithoutReallocating() {
+        var stream = SentenceStream()
+        #expect(stream.feed("That’s fair—let’s ship it. [agreed]") == ["That’s fair—let’s ship it."])
+        #expect(stream.finish("That’s fair—let’s ship it. [agreed]") == "[agreed]")
+    }
 }

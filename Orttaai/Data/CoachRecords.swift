@@ -127,21 +127,18 @@ nonisolated extension DatabaseManager {
     func saveCoachMetrics(_ metrics: [(id: Int64, measures: DictationMeasures)]) throws {
         guard !metrics.isEmpty else { return }
         try dbQueue.write { db in
+            let statement = try db.cachedStatement(sql: """
+                INSERT OR REPLACE INTO coach_metric
+                (transcriptionId, metricsVersion, words, umUh, phraseFillers, wpm, sentenceLengths, repeats, polishChangeRatio, rawKnown)
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                WHERE EXISTS (SELECT 1 FROM transcription WHERE id = ?)
+                """)
             for (id, m) in metrics {
-                // The dictation may have been deleted while it was counted.
-                guard try Bool.fetchOne(db, sql: "SELECT 1 FROM transcription WHERE id = ?", arguments: [id]) == true else { continue }
-                try db.execute(
-                    sql: """
-                    INSERT OR REPLACE INTO coach_metric
-                    (transcriptionId, metricsVersion, words, umUh, phraseFillers, wpm, sentenceLengths, repeats, polishChangeRatio, rawKnown)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    arguments: [
-                        id, DictationMeasures.version, m.words, m.umUh, m.phraseFillers, m.wpm,
-                        m.sentenceLengths.map(String.init).joined(separator: ","),
-                        m.repeats, m.polishChangeRatio, m.rawKnown,
-                    ]
-                )
+                try statement.execute(arguments: [
+                    id, DictationMeasures.version, m.words, m.umUh, m.phraseFillers, m.wpm,
+                    m.sentenceLengths.map(String.init).joined(separator: ","),
+                    m.repeats, m.polishChangeRatio, m.rawKnown, id,
+                ])
             }
         }
     }

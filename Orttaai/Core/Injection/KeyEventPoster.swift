@@ -9,6 +9,10 @@ import os
 protocol KeyEventPosting: AnyObject {
     /// Posts a synthetic Cmd+V chord to the HID event tap.
     func postPasteChord()
+    /// Asynchronous variant of `postPasteChord()` that yields instead of
+    /// blocking the caller's thread between key-down and key-up so the main
+    /// run loop can immediately receive AX value-change notifications.
+    func postPasteChordAsync() async
     /// Posts a synthetic Cmd+C chord to the HID event tap (selection capture
     /// fallback for apps whose AX tree hides the selected text).
     func postCopyChord()
@@ -19,10 +23,20 @@ protocol KeyEventPosting: AnyObject {
     func postBackspaces(count: Int)
 }
 
+extension KeyEventPosting {
+    func postPasteChordAsync() async {
+        postPasteChord()
+    }
+}
+
 final class CGKeyEventPoster: KeyEventPosting {
     /// CGEventKeyboardSetUnicodeString accepts long payloads, but small
     /// chunks with inter-event gaps keep ordering reliable across apps.
     static let typedChunkLength = 20
+    /// Gap between Cmd+V key-down and key-up: macOS triggers paste on
+    /// key-down, and 2 ms keeps distinct HID event timestamps without wasting
+    /// 7 ms of blocking sleep on every paste.
+    static let pasteChordKeyUpDelayNs: UInt64 = 2_000_000
 
     /// Splits `text` into UTF-16 payloads of at most `maxUTF16Length` units,
     /// always breaking on `Character` boundaries so surrogate pairs and
@@ -50,14 +64,30 @@ final class CGKeyEventPoster: KeyEventPosting {
     }
 
     func postPasteChord() {
-        postCommandChord(virtualKey: 0x09, name: "paste") // 0x09 = V key
+        postCommandChord(virtualKey: 0x09, name: "paste", delayUs: 2_000) // 0x09 = V key
+    }
+
+    func postPasteChordAsync() async {
+        let source = CGEventSource(stateID: .hidSystemState)
+        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false) else {
+            Logger.injection.error("Failed to create CGEvents for paste simulation")
+            return
+        }
+
+        keyDown.flags = .maskCommand
+        keyUp.flags = .maskCommand
+
+        keyDown.post(tap: .cghidEventTap)
+        try? await Task.sleep(nanoseconds: Self.pasteChordKeyUpDelayNs)
+        keyUp.post(tap: .cghidEventTap)
     }
 
     func postCopyChord() {
-        postCommandChord(virtualKey: 0x08, name: "copy") // 0x08 = C key
+        postCommandChord(virtualKey: 0x08, name: "copy", delayUs: 4_000) // 0x08 = C key
     }
 
-    private func postCommandChord(virtualKey: CGKeyCode, name: String) {
+    private func postCommandChord(virtualKey: CGKeyCode, name: String, delayUs: useconds_t) {
         let source = CGEventSource(stateID: .hidSystemState)
 
         guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: true),
@@ -70,7 +100,7 @@ final class CGKeyEventPoster: KeyEventPosting {
         keyUp.flags = .maskCommand
 
         keyDown.post(tap: .cghidEventTap)
-        usleep(7_000) // 7ms pause between key-down and key-up
+        usleep(delayUs)
         keyUp.post(tap: .cghidEventTap)
     }
 

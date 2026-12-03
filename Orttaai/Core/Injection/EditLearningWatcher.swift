@@ -11,11 +11,18 @@ protocol InsertedTextWatching: AnyObject {
     /// Recording into `targetApp` has started: get its field ready to read.
     func prepare(targetApp: NSRunningApplication?)
     func watch(insertedText: String, targetApp: NSRunningApplication?)
+    /// Starts watching using an already-confirmed post-paste field snapshot
+    /// when available, avoiding redundant AX IPCs right after injection.
+    func watch(insertedText: String, targetApp: NSRunningApplication?, confirmedBaseline: FocusedFieldRead?)
     func finishCurrentWatch()
 }
 
 extension InsertedTextWatching {
     func prepare(targetApp: NSRunningApplication?) {}
+
+    func watch(insertedText: String, targetApp: NSRunningApplication?, confirmedBaseline: FocusedFieldRead?) {
+        watch(insertedText: insertedText, targetApp: targetApp)
+    }
 }
 
 /// How one check of a dictation's field ended. Shown in Memory › Suggestions
@@ -110,6 +117,10 @@ final class EditLearningWatcher: InsertedTextWatching {
     }
 
     func watch(insertedText: String, targetApp: NSRunningApplication?) {
+        watch(insertedText: insertedText, targetApp: targetApp, confirmedBaseline: nil)
+    }
+
+    func watch(insertedText: String, targetApp: NSRunningApplication?, confirmedBaseline: FocusedFieldRead?) {
         finishCurrentWatch()
         guard settings.learnFromEditsEnabled else { return }
         let appName = targetApp?.localizedName
@@ -119,6 +130,22 @@ final class EditLearningWatcher: InsertedTextWatching {
         }
         guard let processIdentifier = targetApp?.processIdentifier else {
             report(.unreadable, appName, 0)
+            return
+        }
+
+        // Reuse the post-paste baseline already verified by TextInjectionService
+        // so we don't pay redundant AX IPCs on the hot path.
+        if let confirmedBaseline,
+           !confirmedBaseline.isSecure,
+           let text = confirmedBaseline.text,
+           EditCorrectionFinder.fieldText(text, contains: insertedText) {
+            beginWatch(
+                insertedText: insertedText,
+                processIdentifier: processIdentifier,
+                appName: appName,
+                baseline: confirmedBaseline,
+                text: text
+            )
             return
         }
 
@@ -181,6 +208,23 @@ final class EditLearningWatcher: InsertedTextWatching {
             return .notYet
         }
 
+        beginWatch(
+            insertedText: insertedText,
+            processIdentifier: processIdentifier,
+            appName: appName,
+            baseline: baseline,
+            text: text
+        )
+        return .began
+    }
+
+    private func beginWatch(
+        insertedText: String,
+        processIdentifier: pid_t,
+        appName: String?,
+        baseline: FocusedFieldRead,
+        text: String
+    ) {
         current = Watch(
             processIdentifier: processIdentifier,
             appName: appName,
@@ -200,7 +244,6 @@ final class EditLearningWatcher: InsertedTextWatching {
             guard !Task.isCancelled else { return }
             self?.finish(readingFirst: false)
         }
-        return .began
     }
 
     /// `text` is the watched field's new value, or nil when it couldn't be
@@ -232,6 +275,7 @@ final class EditLearningWatcher: InsertedTextWatching {
             _ = readAgain()
         }
         guard let watch = current else { return }
+        (watch.observation as? any CancellableObservation)?.invalidate()
         current = nil
 
         var corrections = EditCorrectionFinder.corrections(
@@ -275,6 +319,7 @@ final class EditLearningWatcher: InsertedTextWatching {
         guard let read = reader.readFocusedField(processIdentifier: watch.processIdentifier),
               read.elementID == watch.baseline.elementID else { return false }
         guard !read.isSecure else {
+            (watch.observation as? any CancellableObservation)?.invalidate()
             current = nil
             report(.secureField, watch.appName, 0)
             return false

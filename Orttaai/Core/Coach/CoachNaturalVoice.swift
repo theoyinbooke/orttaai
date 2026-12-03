@@ -13,6 +13,31 @@ import ExpressAudio
 import Foundation
 import os
 
+/// Type-erased handle over a persistent Pocket TTS or Phonon streaming session
+/// that yields 80 ms Float32 PCM frames (24 kHz mono) as sentences are enqueued.
+nonisolated final class CoachSpeechStream: Sendable {
+    let frames: AsyncThrowingStream<[Float], Error>
+    private let enqueueFn: @Sendable (String) -> Void
+    private let finishFn: @Sendable () -> Void
+    private let cancelFn: @Sendable () async -> Void
+
+    init(
+        frames: AsyncThrowingStream<[Float], Error>,
+        enqueue: @escaping @Sendable (String) -> Void,
+        finish: @escaping @Sendable () -> Void,
+        cancel: @escaping @Sendable () async -> Void
+    ) {
+        self.frames = frames
+        self.enqueueFn = enqueue
+        self.finishFn = finish
+        self.cancelFn = cancel
+    }
+
+    func enqueue(_ text: String) { enqueueFn(text) }
+    func finish() { finishFn() }
+    func cancel() async { await cancelFn() }
+}
+
 @MainActor
 final class CoachNaturalVoice: ObservableObject {
     static let shared = CoachNaturalVoice()
@@ -58,6 +83,8 @@ final class CoachNaturalVoice: ObservableObject {
     private var presetManager: AnyObject?
     private var presetLoading: Task<AnyObject?, Never>?
     private var voiceData: [String: PocketTtsVoiceData] = [:]
+    private var idleUnloadTask: Task<Void, Never>?
+    private static let idleUnloadDelay: Duration = .seconds(300)
 
     init() {
         refresh()
@@ -107,9 +134,14 @@ final class CoachNaturalVoice: ObservableObject {
             let access = try ModelStorageLocation.beginAccess(createIfNeeded: true, requiresWrite: true)
             let folder = Self.folder(in: access.url)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            // Pocket TTS is about three quarters of the download.
+            // Pocket TTS is about three quarters of the download. Fresh installs
+            // pull the ANE placement so Ola TTS never competes with Ollama on GPU.
             let cloneShare = Self.presetsSupported ? 0.75 : 1.0
-            _ = try await PocketTtsResourceDownloader.ensureModels(language: .english, directory: folder) { progress in
+            _ = try await PocketTtsResourceDownloader.ensureModels(
+                language: .english,
+                directory: folder,
+                placement: .ane
+            ) { progress in
                 Task { @MainActor in CoachNaturalVoice.shared.report(progress.fractionCompleted * cloneShare) }
             }
             try Data(#"{"model":"pocket-tts v2.1 english"}"#.utf8).write(to: folder.appendingPathComponent(Self.cloneMarker))
@@ -135,6 +167,12 @@ final class CoachNaturalVoice: ObservableObject {
     }
 
     func remove() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
+        cloneLoading?.cancel()
+        cloneLoading = nil
+        presetLoading?.cancel()
+        presetLoading = nil
         cloneManager = nil
         presetManager = nil
         voiceData = [:]
@@ -145,17 +183,126 @@ final class CoachNaturalVoice: ObservableObject {
         refresh()
     }
 
-    /// Loads the speaker's model and voice, and says a word nobody hears, so
-    /// the scene's first line comes as quickly as the rest.
+    /// Loads the speaker's model and voice conditioning ahead of time without
+    /// synthesizing a throwaway utterance, so the opening line starts quickly.
     func warmUp(_ speaker: String) async {
-        guard canSpeak(as: speaker) else { return }
-        _ = await speech("Hello.", as: speaker)
+        let key = speaker.lowercased()
+        guard canSpeak(as: key) else { return }
+        scheduleIdleUnload()
+        if let url = Self.voiceURL(for: key) {
+            guard await prepareClone() != nil else { return }
+            _ = await loadVoiceData(key: key, url: url)
+            return
+        }
+        if let preset = Self.presetVoices[key], #available(macOS 15, *) {
+            guard let manager = await preparePresets() else { return }
+            // Opening and immediately cancelling a session warms and caches
+            // the voice's Fp16Snapshot without synthesizing audio.
+            if let session = try? await manager.makeSession(voice: preset) {
+                await session.cancel()
+            }
+        }
+    }
+
+    /// Opens a persistent streaming TTS session for `speaker`, keeping voice
+    /// KV conditioning warm across all enqueued sentences and yielding 80 ms
+    /// 24 kHz Float32 PCM frames as soon as each frame is generated.
+    func openStream(as speaker: String) async -> CoachSpeechStream? {
+        let key = speaker.lowercased()
+        guard canSpeak(as: key) else { return nil }
+        scheduleIdleUnload()
+        if let url = Self.voiceURL(for: key) {
+            guard let manager = await prepareClone(),
+                  let voice = await loadVoiceData(key: key, url: url) else { return nil }
+            do {
+                let session = try await manager.makeSession(voiceData: voice)
+                let (mapped, continuation) = AsyncThrowingStream<[Float], Error>.makeStream()
+                let pump = Task.detached(priority: .userInitiated) {
+                    do {
+                        for try await frame in session.frames {
+                            continuation.yield(frame.samples)
+                        }
+                        continuation.finish()
+                    } catch {
+                        continuation.finish(throwing: error)
+                    }
+                }
+                continuation.onTermination = { _ in
+                    pump.cancel()
+                    Task { await session.cancel() }
+                }
+                return CoachSpeechStream(
+                    frames: mapped,
+                    enqueue: { session.enqueue($0) },
+                    finish: { session.finish() },
+                    cancel: {
+                        pump.cancel()
+                        await session.cancel()
+                        continuation.finish()
+                    }
+                )
+            } catch {
+                Logger.model.error("Coach couldn't open stream for \(key, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                return nil
+            }
+        }
+        if let preset = Self.presetVoices[key], #available(macOS 15, *) {
+            guard let manager = await preparePresets() else { return nil }
+            do {
+                let session = try await manager.makeSession(voice: preset)
+                let (mapped, continuation) = AsyncThrowingStream<[Float], Error>.makeStream()
+                let pump = Task.detached(priority: .userInitiated) {
+                    do {
+                        for try await frame in session.frames {
+                            continuation.yield(frame.samples)
+                        }
+                        continuation.finish()
+                    } catch {
+                        continuation.finish(throwing: error)
+                    }
+                }
+                continuation.onTermination = { _ in
+                    pump.cancel()
+                    Task { await session.cancel() }
+                }
+                return CoachSpeechStream(
+                    frames: mapped,
+                    enqueue: { session.enqueue($0) },
+                    finish: { session.finish() },
+                    cancel: {
+                        pump.cancel()
+                        await session.cancel()
+                        continuation.finish()
+                    }
+                )
+            } catch {
+                Logger.model.error("Coach couldn't open stream for \(key, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                return nil
+            }
+        }
+        return nil
+    }
+
+    /// Reclaims ~700-940 MB of pinned TTS weights once Coach has been quiet.
+    private func scheduleIdleUnload() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.idleUnloadDelay)
+            guard !Task.isCancelled, let self else { return }
+            guard CoachCenter.shared.activeScene == nil, CoachCenter.shared.activeSession == nil else {
+                self.scheduleIdleUnload()
+                return
+            }
+            self.cloneManager = nil
+            self.presetManager = nil
+        }
     }
 
     /// The line as 24 kHz WAV in the speaker's own voice, or nil.
     func speech(_ text: String, as speaker: String) async -> Data? {
         let key = speaker.lowercased()
         guard canSpeak(as: key) else { return nil }
+        scheduleIdleUnload()
         if let url = Self.voiceURL(for: key) {
             return await clonedSpeech(text, key: key, url: url)
         }
@@ -167,21 +314,42 @@ final class CoachNaturalVoice: ObservableObject {
 
     // MARK: Pocket TTS, for cloned voices
 
+    private func loadVoiceData(key: String, url: URL) async -> PocketTtsVoiceData? {
+        if let cached = voiceData[key] { return cached }
+        let loaded: PocketTtsVoiceData? = await Task.detached(priority: .userInitiated) {
+            try? PocketTtsVoiceCloner.loadVoice(from: url)
+        }.value
+        if let loaded { voiceData[key] = loaded }
+        return loaded
+    }
+
     private func clonedSpeech(_ text: String, key: String, url: URL) async -> Data? {
-        guard let manager = await prepareClone() else { return nil }
+        guard let manager = await prepareClone(),
+              let voice = await loadVoiceData(key: key, url: url) else { return nil }
         do {
-            let voice: PocketTtsVoiceData
-            if let cached = voiceData[key] {
-                voice = cached
-            } else {
-                voice = try manager.loadClonedVoice(from: url)
-                voiceData[key] = voice
-            }
             return try await manager.synthesize(text: text, voiceData: voice)
         } catch {
             Logger.model.error("Coach couldn't speak as \(key, privacy: .public): \(error.localizedDescription, privacy: .public)")
             return nil
         }
+    }
+
+    /// Uses ANE placement whenever the ANE models are already installed on disk
+    /// (avoiding Metal GPU contention with Ollama), falling back to GPU on
+    /// existing installs without triggering an unexpected download, and retrying
+    /// without ANE if the host chip rejects an ANE stage (e.g. M1 Max macOS 26.6).
+    private nonisolated static func installedClonePlacement(in folder: URL) -> PocketTtsModelPlacement {
+        let langRoot = folder
+            .appendingPathComponent("Models", isDirectory: true)
+            .appendingPathComponent("pocket-tts", isDirectory: true)
+            .appendingPathComponent(PocketTtsLanguage.english.repoSubdirectory, isDirectory: true)
+        let aneStep = langRoot.appendingPathComponent("flowlm_step_ane.mlmodelc")
+        let anePrefill = langRoot.appendingPathComponent("cond_prefill_ane.mlmodelc")
+        if FileManager.default.fileExists(atPath: aneStep.path),
+           FileManager.default.fileExists(atPath: anePrefill.path) {
+            return .ane
+        }
+        return .gpu
     }
 
     /// Loads Pocket TTS once. Nil when it isn't installed or won't load.
@@ -191,11 +359,31 @@ final class CoachNaturalVoice: ObservableObject {
         let task = Task<PocketTtsManager?, Never> {
             do {
                 let access = try ModelStorageLocation.beginAccess(createIfNeeded: false, requiresWrite: false)
-                let manager = PocketTtsManager(directory: Self.folder(in: access.url))
-                try await manager.initialize()
-                self.access = access
-                self.cloneManager = manager
-                return manager
+                let folder = Self.folder(in: access.url)
+                let placement = Self.installedClonePlacement(in: folder)
+                do {
+                    let manager = PocketTtsManager(directory: folder, placement: placement)
+                    try await manager.initialize()
+                    guard !Task.isCancelled else { return nil }
+                    self.access = access
+                    self.cloneManager = manager
+                    return manager
+                } catch {
+                    guard !Task.isCancelled else { return nil }
+                    // Retry off Neural Engine using the SAME installed placement
+                    // so we never trigger an unintended network download or fail offline.
+                    Logger.model.warning("Pocket TTS primary init failed (\(error.localizedDescription, privacy: .public)); retrying without Neural Engine")
+                    let fallback = PocketTtsManager(
+                        directory: folder,
+                        placement: placement,
+                        computeUnits: .avoidNeuralEngine
+                    )
+                    try await fallback.initialize()
+                    guard !Task.isCancelled else { return nil }
+                    self.access = access
+                    self.cloneManager = fallback
+                    return fallback
+                }
             } catch {
                 self.failed("clone", error)
                 return nil

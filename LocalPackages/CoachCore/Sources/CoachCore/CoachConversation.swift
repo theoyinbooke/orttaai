@@ -34,6 +34,7 @@ extension CoachPartnerPrompt {
                 scene.partnerBrief,
                 "Stay in character as \(scene.partnerName). Speak in one to three short sentences, as in conversation. Never mention being an AI model or a roleplay.",
                 "Reply with only what \(scene.partnerName) says: no name, no quotation marks, no stage directions.",
+                "On a new line at the very end, add one bracketed mood word: [pushing], [weighing], or [agreed].",
             ].joined(separator: "\n")),
             // Chat templates expect the person to speak first.
             ChatLine(.user, "(The conversation starts.)"),
@@ -42,6 +43,43 @@ extension CoachPartnerPrompt {
             lines.append(ChatLine(turn.speaker == .partner ? .assistant : .user, turn.text))
         }
         return lines
+    }
+
+    /// Extracts an inline trailing mood tag (`[pushing]`, `[weighing]`, or
+    /// `[agreed]`) appended to a partner reply, returning the clean spoken
+    /// text and the parsed mood. Keeps the multi-turn KV cache warm without a
+    /// separate mood request.
+    public static func extractMood(from reply: String) -> (text: String, mood: PartnerMood?) {
+        let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Tolerate an occasional stray period/exclamation right after `]`.
+        let withoutTrailingPunct = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: ".!?"))
+        guard withoutTrailingPunct.hasSuffix("]"), let open = withoutTrailingPunct.lastIndex(of: "[") else {
+            return (trimmed, nil)
+        }
+        let innerStart = withoutTrailingPunct.index(after: open)
+        let innerEnd = withoutTrailingPunct.index(before: withoutTrailingPunct.endIndex)
+        guard innerStart < innerEnd else { return (trimmed, nil) }
+        let tag = withoutTrailingPunct[innerStart..<innerEnd].lowercased().trimmingCharacters(in: .whitespaces)
+        guard let mood = PartnerMood(rawValue: tag) else {
+            return (trimmed, nil)
+        }
+        let body = withoutTrailingPunct[..<open].trimmingCharacters(in: .whitespacesAndNewlines)
+        return (body, mood)
+    }
+
+    /// Strips any complete or in-progress trailing mood tag (`[`, `[push...`,
+    /// `[pushing]`, `[pushing].`) at the very end of streamed text so tags
+    /// never flicker in the UI or leak into speech synthesis, without ever
+    /// hiding mid-sentence bracketed words.
+    public static func strippingStreamingMoodTag(_ text: String) -> String {
+        guard let open = text.lastIndex(of: "[") else { return text }
+        let tail = text[open...].lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let tailNoPunct = tail.trimmingCharacters(in: CharacterSet(charactersIn: ".!?"))
+        let candidates = ["[pushing]", "[weighing]", "[agreed]"]
+        let isTrailingPartial = candidates.contains { $0.hasPrefix(tail) }
+        let isTrailingComplete = candidates.contains(tailNoPunct)
+        guard isTrailingPartial || isTrailingComplete else { return text }
+        return String(text[..<open]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public static let moodSchema = """
@@ -105,39 +143,53 @@ extension CoachPartnerPrompt {
 }
 
 /// Hands on each sentence of a reply as soon as it's complete, from text that
-/// grows as it streams in.
+/// grows as it streams in. Scans only the newly appended suffix (O(delta))
+/// instead of re-scanning from the beginning on every token.
 public struct SentenceStream: Sendable {
-    private var handedOn = 0
+    private var handedOnUTF8 = 0
 
     public init() {}
 
+    private static func alignedIndex(in text: String, utf8Offset: Int) -> String.Index {
+        let utf8 = text.utf8
+        let clamped = min(max(0, utf8Offset), utf8.count)
+        let raw = utf8.index(utf8.startIndex, offsetBy: clamped)
+        return raw.samePosition(in: text) ?? text.index(before: text.index(after: raw))
+    }
+
     /// New complete sentences in `text`, the whole reply so far.
     public mutating func feed(_ text: String) -> [String] {
-        let characters = Array(text)
+        let utf8 = text.utf8
+        guard handedOnUTF8 < utf8.count else { return [] }
+        var start = Self.alignedIndex(in: text, utf8Offset: handedOnUTF8)
+        var index = start
         var sentences: [String] = []
-        var start = handedOn
-        var index = handedOn
-        while index < characters.count {
-            let character = characters[index]
-            let next = index + 1 < characters.count ? characters[index + 1] : nil
-            // A sentence ends at . ? ! once a space follows, so "3.5" and "e.g." mid-word wait.
-            if ".?!".contains(character), let next, next == " " || next == "\n" {
-                let sentence = String(characters[start...index]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if sentence.count > 1 { sentences.append(sentence) }
-                start = index + 1
+        while index < text.endIndex {
+            let character = text[index]
+            let nextIndex = text.index(after: index)
+            if ".?!".contains(character), nextIndex < text.endIndex {
+                let next = text[nextIndex]
+                // A sentence ends at . ? ! once whitespace or a trailing mood tag '[' follows,
+                // so "3.5" and "e.g." mid-word wait.
+                if next == " " || next == "\n" || next == "[" {
+                    let sentence = text[start...index].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if sentence.count > 1 { sentences.append(sentence) }
+                    start = nextIndex
+                }
             }
-            index += 1
+            index = nextIndex
         }
-        handedOn = start
+        handedOnUTF8 = utf8.distance(from: utf8.startIndex, to: start)
         return sentences
     }
 
     /// Whatever is left once the reply is complete.
     public mutating func finish(_ text: String) -> String? {
-        let characters = Array(text)
-        guard handedOn < characters.count else { return nil }
-        let rest = String(characters[handedOn...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        handedOn = characters.count
+        let utf8 = text.utf8
+        guard handedOnUTF8 < utf8.count else { return nil }
+        let start = Self.alignedIndex(in: text, utf8Offset: handedOnUTF8)
+        let rest = text[start...].trimmingCharacters(in: .whitespacesAndNewlines)
+        handedOnUTF8 = utf8.count
         return rest.isEmpty ? nil : rest
     }
 }
@@ -155,7 +207,8 @@ public struct TurnDetector: Sendable {
 
     public var pause: TimeInterval
     public var patience: TimeInterval
-    private let calibration: TimeInterval = 0.3
+    private let calibration: TimeInterval
+    private let onset: TimeInterval
     private var startedAt: TimeInterval?
     private var patienceFrom: TimeInterval?
     private var floorSamples: [Float] = []
@@ -170,9 +223,18 @@ public struct TurnDetector: Sendable {
     /// - Parameters:
     ///   - pause: Quiet that ends a turn once you've spoken.
     ///   - patience: How long to wait for you to start before giving up.
-    public init(pause: TimeInterval = 0.8, patience: TimeInterval = 12) {
+    ///   - calibration: Initial room-floor sampling window.
+    ///   - onset: Continuous sound required to count as speech.
+    public init(
+        pause: TimeInterval = 0.8,
+        patience: TimeInterval = 12,
+        calibration: TimeInterval = 0.3,
+        onset: TimeInterval = 0.2
+    ) {
         self.pause = pause
         self.patience = patience
+        self.calibration = calibration
+        self.onset = onset
     }
 
     /// Starts the wait for you to speak afresh from `time`: listening began
@@ -197,8 +259,8 @@ public struct TurnDetector: Sendable {
         if level >= threshold {
             loudSince = loudSince ?? time
             lastLoud = time
-            // A short click isn't speech; a fifth of a second of sound is.
-            if !heardSpeech, let since = loudSince, time - since >= 0.2 {
+            // A short click isn't speech; sustained sound is.
+            if !heardSpeech, let since = loudSince, time - since >= onset {
                 heardSpeech = true
                 speechStartedAt = since
                 return .started

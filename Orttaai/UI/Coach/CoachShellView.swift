@@ -50,9 +50,11 @@ struct CoachShellView: View {
         Group {
             if let scene = center.activeScene {
                 CoachSceneView(session: scene)
+                    .id(ObjectIdentifier(scene))
             } else if let session = center.activeSession {
                 // A rep is a focus mode: no rail, no tabs.
                 CoachSessionView(session: session)
+                    .id(ObjectIdentifier(session))
             } else {
                 HStack(spacing: 0) {
                     SectionRail(navigation: navigation, look: .coach)
@@ -76,7 +78,9 @@ struct CoachShellView: View {
         }
         .overlay { CoachSetupHost() }
         .task {
-            await center.refresh()
+            if !center.hasLoaded || center.snapshot == nil {
+                await center.refresh()
+            }
             await offerModelSetup()
         }
         .onChange(of: firstRunDone) { _, _ in Task { await offerModelSetup() } }

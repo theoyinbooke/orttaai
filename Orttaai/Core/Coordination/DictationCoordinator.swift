@@ -179,6 +179,22 @@ final class DictationCoordinator {
     /// Changes whenever the silence monitor starts, so a verdict that
     /// arrives after its recording ended is dropped.
     private var voiceListeningSession = UUID()
+    /// Snapshot of transcription settings + vocabulary terms already synced to
+    /// `transcriptionService` for the active recording, so stop-time finalization
+    /// skips redundant actor hops when nothing changed mid-recording.
+    private struct SessionSyncSnapshot: Equatable {
+        let language: String
+        let computeMode: String
+        let decodingPreferences: DecodingPreferences
+        let expressLiveSegments: Bool
+        let isExpressActive: Bool
+        let selectedModelID: String
+        let vocabularyBiasTerms: [String]
+        let wordBoostTerms: [WordBoostTerm]
+    }
+
+    private var sessionSyncedSnapshot: SessionSyncSnapshot?
+
     /// Receives one numbers-and-enums trace per recording end. Nil (inert)
     /// unless the app installs the diagnostics log.
     var recordingEndSink: ((RecordingEndTrace) -> Void)?
@@ -439,6 +455,10 @@ final class DictationCoordinator {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
+            // Ensure any deferred clipboard restore from an immediately prior
+            // dictation finishes before SelectionCaptureService touches Cmd+C
+            // or reads NSPasteboard.general.
+            await self.injectionService.flushPendingClipboardRestore()
             let captureResult = await self.captureEditTarget(processIdentifier: frontmostApp?.processIdentifier)
             self.isCapturingEditSelection = false
 
@@ -567,6 +587,7 @@ final class DictationCoordinator {
         recordingMode = .pushToTalk
         sessionKind = kind
         editSelection = selection
+        sessionSyncedSnapshot = nil
         editLearner?.prepare(targetApp: frontmostApp)
         selectionPeekTask?.cancel()
         selectionPeekTask = nil
@@ -766,14 +787,23 @@ final class DictationCoordinator {
         var injectionTelemetry: InjectionTelemetry?
 
         do {
-            // Sync transcription settings before transcribing
+            // Sync transcription settings before transcribing — skip redundant
+            // cross-actor hops when startBackgroundDecodeLoop already synced
+            // this exact snapshot for the recording.
             let settingsSyncStart = CFAbsoluteTimeGetCurrent()
-            await syncTranscriptionSettings()
+            let currentSync = currentSessionSyncSnapshot()
+            let alreadySynced = (sessionSyncedSnapshot == currentSync)
+            if !alreadySynced {
+                await syncTranscriptionSettings()
+            }
             settingsSyncMs = Int((CFAbsoluteTimeGetCurrent() - settingsSyncStart) * 1000)
 
-            try await ensureTranscriptionModelLoaded()
-            await transcriptionService.setVocabularyBias(terms: sessionVocabularyBiasTerms())
-            await transcriptionService.setWordBoostVocabulary(sessionWordBoostTerms())
+            let loadedModelID = try await ensureTranscriptionModelLoaded()
+            if !alreadySynced {
+                await transcriptionService.setVocabularyBias(terms: currentSync.vocabularyBiasTerms)
+                await transcriptionService.setWordBoostVocabulary(currentSync.wordBoostTerms)
+                sessionSyncedSnapshot = currentSync
+            }
 
             // Finalize the silent background session. The transcription
             // service reuses committed 15-second/pause-bounded clips and a
@@ -851,10 +881,9 @@ final class DictationCoordinator {
             let output = await processedText(input)
             textProcessingMs = Int((CFAbsoluteTimeGetCurrent() - textProcessStart) * 1000)
 
-            let runtimeModelID = await transcriptionService.loadedModelID()
             let resolvedModelID: String = {
-                if let runtimeModelID, !runtimeModelID.isEmpty {
-                    return runtimeModelID
+                if !loadedModelID.isEmpty {
+                    return loadedModelID
                 }
                 let activeModelID = settings.activeModelId.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !activeModelID.isEmpty {
@@ -862,11 +891,11 @@ final class DictationCoordinator {
                 }
                 return settings.selectedModelId
             }()
-            settings.recordLoadedModel(resolvedModelID)
 
             // Persist the final transcript before interacting with another
             // application. A destination crash or failed paste must never make
-            // a completed dictation disappear from History.
+            // a completed dictation disappear from History. With WAL enabled on
+            // the shared queue, this commit stays sub-millisecond.
             let preDeliveryProcessingMs = Int((CFAbsoluteTimeGetCurrent() - processingStart) * 1000)
             let historyEntryID = await persistTranscription(
                 text: output.text,
@@ -927,13 +956,15 @@ final class DictationCoordinator {
 
             switch result {
             case .success(let method):
-                // Its sound and what the sound anchors decided, for learning
-                // from what you then change (SoundAnchorLearning).
+                let watchedApp = targetApp
+                let confirmedBaseline = injectionTelemetry?.confirmedFieldRead
+                // Capture sound-anchor decisions synchronously before transitioning
+                // to idle/watching so an immediate follow-up dictation or chat send
+                // never races `SoundAnchorLearning.shared.remember`.
                 SoundAnchorLearning.shared.remember(
                     samples: samples, inserted: output.text,
                     decisions: await transcriptionService.lastSoundDecisions()
                 )
-                editLearner?.watch(insertedText: output.text, targetApp: targetApp)
                 rememberInsertion(output.text)
                 if sessionLostAudio {
                     state = .error(message: "Some audio was lost. The rest was inserted.")
@@ -942,6 +973,11 @@ final class DictationCoordinator {
                     state = .idle
                 }
                 endSessionContext()
+                editLearner?.watch(
+                    insertedText: output.text,
+                    targetApp: watchedApp,
+                    confirmedBaseline: confirmedBaseline
+                )
                 Logger.dictation.info(
                     "Latency telemetry (ms): settings=\(settingsSyncMs ?? -1), transcribe=\(transcriptionMs ?? -1), process=\(textProcessingMs ?? -1), inject=\(injectionMs ?? -1), activate=\(injectionTelemetry?.appActivationMs ?? -1), restoreDelay=\(injectionTelemetry?.clipboardRestoreDelayMs ?? -1), pipeline=\(processingMs), method=\(method.rawValue)"
                 )
@@ -1321,8 +1357,9 @@ final class DictationCoordinator {
         )
     }
 
+    @discardableResult
     @MainActor
-    private func ensureTranscriptionModelLoaded() async throws {
+    private func ensureTranscriptionModelLoaded() async throws -> String {
         let whisperModelID = settings.applyLanguageOptimizedSmallModelSelection()
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !whisperModelID.isEmpty else {
@@ -1331,8 +1368,9 @@ final class DictationCoordinator {
 
         if settings.isExpressEngineActive, !expressFailedThisSession {
             do {
-                try await ensureModelLoaded(settings.expressModel.modelID)
-                return
+                let expressID = settings.expressModel.modelID
+                try await ensureModelLoaded(expressID)
+                return expressID
             } catch {
                 // A dictation never fails because of Express: use Whisper and say so.
                 Logger.model.error(
@@ -1345,6 +1383,7 @@ final class DictationCoordinator {
             }
         }
         try await ensureModelLoaded(whisperModelID)
+        return whisperModelID
     }
 
     @MainActor
@@ -1421,24 +1460,32 @@ final class DictationCoordinator {
         backgroundDecodeTask = Task(priority: .userInitiated) { [weak self] in
             guard let self else { return }
 
+            let syncSnapshot = self.currentSessionSyncSnapshot()
             await self.syncTranscriptionSettings()
             // Load the model dictation needs while the speaker is still
             // talking, so a model that was unloaded (a language change, say) or
             // never warmed is ready by key release instead of loading then.
             // Release awaits the same load if it's still running.
+            var modelLoaded = false
             do {
                 try await self.ensureTranscriptionModelLoaded()
+                modelLoaded = true
             } catch {
                 Logger.model.error("Loading the model at key-down failed: \(error.localizedDescription, privacy: .public)")
             }
             guard !Task.isCancelled else { return }
-            await self.transcriptionService.setVocabularyBias(terms: self.sessionVocabularyBiasTerms())
-            await self.transcriptionService.setWordBoostVocabulary(self.sessionWordBoostTerms())
+            await self.transcriptionService.setVocabularyBias(terms: syncSnapshot.vocabularyBiasTerms)
+            await self.transcriptionService.setWordBoostVocabulary(syncSnapshot.wordBoostTerms)
             guard !Task.isCancelled else { return }
+            if modelLoaded {
+                self.sessionSyncedSnapshot = syncSnapshot
+            }
 
             // A stale handler from an earlier session must never receive
             // provisional text. Background decoding is deliberately headless.
+            guard !Task.isCancelled else { return }
             await self.transcriptionService.setLiveTranscriptEventHandler(nil)
+            guard !Task.isCancelled else { return }
             await self.transcriptionService.beginLiveTranscriptionSession()
 
             while !Task.isCancelled {
@@ -1596,6 +1643,21 @@ final class DictationCoordinator {
         await settings.syncTranscriptionSettings(to: transcriptionService)
     }
 
+    private func currentSessionSyncSnapshot() -> SessionSyncSnapshot {
+        SessionSyncSnapshot(
+            language: settings.effectiveDictationLanguage,
+            computeMode: settings.computeMode,
+            decodingPreferences: settings.decodingPreferences,
+            expressLiveSegments: settings.expressLiveSegmentsEnabled,
+            isExpressActive: settings.isExpressEngineActive,
+            selectedModelID: settings.isExpressEngineActive
+                ? settings.expressModel.modelID
+                : settings.applyLanguageOptimizedSmallModelSelection(),
+            vocabularyBiasTerms: sessionVocabularyBiasTerms(),
+            wordBoostTerms: sessionWordBoostTerms()
+        )
+    }
+
     /// Whether a finished recording has enough of its audio to transcribe.
     nonisolated enum CaptureCompleteness: Equatable {
         /// All, or nearly all, of the audio arrived.
@@ -1699,56 +1761,99 @@ extension DictationCoordinator {
         return !isPracticeRecording && !isCapturingEditSelection
     }
 
-    /// Records a rep on the dictation microphone. Nothing is pasted and
-    /// nothing goes to History.
+    /// Records a rep on the dictation microphone, running the same incremental
+    /// background ASR loop as Dictation so decoding overlaps with speaking and
+    /// trailing pauses. Nothing is pasted and nothing goes to History.
     func startPracticeRecording() throws {
         guard canStartPractice else { throw OrttaaiError.transcriptionFailed(underlying: CoachPracticeError.busy) }
         try audioService.startCapture(deviceID: settings.selectedInputDeviceID)
         isPracticeRecording = true
         practiceStartedAt = Date()
+        startBackgroundDecodeLoop()
     }
 
-    /// How loud the last tenth of a second was, 0 to 1, for the meter.
+    /// Lock-free mic loudness (0 to 1) computed via vDSP_rmsqv on the audio tap,
+    /// avoiding `sampleQueue.sync` contention and per-tick `[Float]` copies.
     func practiceLevel() -> Float {
         guard isPracticeRecording else { return 0 }
-        let recent = audioService.currentSamplesSnapshot(maxSamples: 1_600)
-        guard !recent.isEmpty else { return 0 }
-        let rms = sqrt(recent.reduce(0) { $0 + $1 * $1 } / Float(recent.count))
-        return min(1, rms * 8)
+        return min(1, audioService.audioLevel * 1.6)
     }
 
-    /// Loads the speech model ahead of the first turn, so finishing it is quick.
-    func preparePractice() async {
+    /// Loads the speech model (and optionally Polish) ahead of the first turn,
+    /// syncing settings + vocabulary once so stop-time finalization is instant.
+    func preparePractice(warmPolish: Bool = false) async {
+        let syncSnapshot = currentSessionSyncSnapshot()
         await syncTranscriptionSettings()
         expressFailedThisSession = false
+        var modelLoaded = false
         do {
             try await ensureTranscriptionModelLoaded()
+            modelLoaded = true
         } catch {
             Logger.model.info("Coach couldn't load the speech model ahead: \(error.localizedDescription, privacy: .public)")
         }
+        await transcriptionService.setVocabularyBias(terms: syncSnapshot.vocabularyBiasTerms)
+        await transcriptionService.setWordBoostVocabulary(syncSnapshot.wordBoostTerms)
+        if modelLoaded {
+            sessionSyncedSnapshot = syncSnapshot
+        }
+        if warmPolish {
+            (textProcessor as? PolishWarming)?.warmPolishIfIdle()
+        }
     }
 
-    /// Stops the rep and transcribes it with the dictation engine, and Polish
-    /// unless `polish` is false (a scene turn, where a quick reply matters more).
-    /// `skippingFirst` seconds of quiet before you spoke are left out, so they
-    /// don't count towards the time you spoke.
+    /// Stops the rep and transcribes it using incremental background decode
+    /// reuse (`finalizeLiveTranscription`), plus Polish unless `polish` is false.
+    /// `skippingFirst` seconds of pre-speech silence are excluded from spoken
+    /// duration without invalidating the live background ASR audio buffer.
     func finishPracticeRecording(polish: Bool = true, skippingFirst skip: TimeInterval = 0) async throws -> CoachHeard {
         guard isPracticeRecording else { throw OrttaaiError.transcriptionFailed(underlying: CoachPracticeError.notRecording) }
-        var samples = audioService.stopCapture()
-        let skipped = min(samples.count, Int(max(0, skip) * 16_000))
-        if skipped > 0 { samples.removeFirst(skipped) }
-        isPracticeRecording = false
-        practiceStartedAt = nil
-        let durationMs = Int(Double(samples.count) / 16.0)
-        guard samples.count >= 8_000 else { throw OrttaaiError.transcriptionFailed(underlying: CoachPracticeError.tooShort) }
+        // Keep `isPracticeRecording == true` until transcription completes so
+        // a global dictation hotkey cannot hijack or cancel the live session.
+        defer {
+            isPracticeRecording = false
+            practiceStartedAt = nil
+        }
+        stopBackgroundDecodePolling()
+        let samples = audioService.stopCapture()
 
-        await syncTranscriptionSettings()
-        try await ensureTranscriptionModelLoaded()
-        await transcriptionService.setVocabularyBias(terms: sessionVocabularyBiasTerms())
-        await transcriptionService.setWordBoostVocabulary(sessionWordBoostTerms())
+        let skipped = min(samples.count, Int(max(0, skip) * 16_000))
+        let spokenSampleCount = samples.count - skipped
+        let durationMs = Int(Double(spokenSampleCount) / 16.0)
+        guard spokenSampleCount >= 8_000 else {
+            discardBackgroundDecodeSession()
+            throw OrttaaiError.transcriptionFailed(underlying: CoachPracticeError.tooShort)
+        }
+
+        let currentSync = currentSessionSyncSnapshot()
+        let alreadySynced = (sessionSyncedSnapshot == currentSync)
+        do {
+            if !alreadySynced {
+                await syncTranscriptionSettings()
+            }
+            try await ensureTranscriptionModelLoaded()
+            if !alreadySynced {
+                await transcriptionService.setVocabularyBias(terms: currentSync.vocabularyBiasTerms)
+                await transcriptionService.setWordBoostVocabulary(currentSync.wordBoostTerms)
+                sessionSyncedSnapshot = currentSync
+            }
+        } catch {
+            discardBackgroundDecodeSession()
+            throw error
+        }
+
         let raw: String
         do {
-            raw = try await transcriptionService.transcribe(audioSamples: samples)
+            if skipped > 0 {
+                // Trim leading pre-speech silence / headphone partner bleed so
+                // ASR never hallucinates on it.
+                discardBackgroundDecodeSession()
+                raw = try await transcriptionService.transcribe(audioSamples: Array(samples[skipped...]))
+            } else {
+                // Reuse incremental Express early-decode and WhisperKit
+                // committed clips computed while speaking.
+                raw = try await transcriptionService.finalizeLiveTranscription(audioSamples: samples)
+            }
         } catch {
             // A sound with no words in it: nothing was said, not a failure.
             if let nsError = error.orttaaiUnderlying, nsError.domain == "com.orttaai", nsError.code == -1 {
@@ -1767,6 +1872,7 @@ extension DictationCoordinator {
 
     func cancelPracticeRecording() {
         guard isPracticeRecording else { return }
+        discardBackgroundDecodeSession()
         _ = audioService.stopCapture()
         isPracticeRecording = false
         practiceStartedAt = nil

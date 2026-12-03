@@ -132,6 +132,16 @@ protocol LocalLLMServing: Sendable {
         keepAlive: String
     ) async throws -> Int
 
+    /// Warms `model` with a specific `numContext` so Ollama allocates the exact
+    /// KV-cache slot size subsequent requests will use (avoiding a runner reload).
+    func warmModel(
+        baseURLString: String,
+        model: String,
+        timeoutMs: Int,
+        numContext: Int?,
+        keepAlive: String
+    ) async throws -> Int
+
     /// Streaming variant of `chat`. `onDelta` receives the accumulated
     /// response text so far (not the increment) each time more arrives, so a
     /// consumer can replace its display content wholesale; `onThinking` does
@@ -153,6 +163,22 @@ protocol LocalLLMServing: Sendable {
 }
 
 extension LocalLLMServing {
+    func warmModel(
+        baseURLString: String,
+        model: String,
+        timeoutMs: Int,
+        numContext: Int?,
+        keepAlive: String
+    ) async throws -> Int {
+        _ = numContext
+        return try await warmModel(
+            baseURLString: baseURLString,
+            model: model,
+            timeoutMs: timeoutMs,
+            keepAlive: keepAlive
+        )
+    }
+
     func modelCapabilities(baseURLString: String, model: String, timeoutMs: Int) async -> Set<String>? {
         nil
     }

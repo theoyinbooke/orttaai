@@ -23,6 +23,12 @@ nonisolated struct CoachModelSetup: Sendable, Equatable {
 }
 
 nonisolated enum CoachModels {
+    /// Unified context window across partner warm-up, partner chat, mood,
+    /// judge, and coach note. Keeping `num_ctx` identical prevents Ollama from
+    /// tearing down and reloading multi-GB runners between warm-up -> Turn 1
+    /// and Judge -> Coach Note.
+    static let contextLength = 4_096
+
     /// The model Orttaai's insights already use, as the starting choice.
     static var insightsModel: String {
         let value = UserDefaults.standard.string(forKey: "localLLMInsightsModel")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -95,18 +101,21 @@ nonisolated enum CoachModels {
         await judge(questionText: question.question, text: text, context: context, setup: setup)
     }
 
-    /// The scene partner's reply, streamed: `onText` gets the reply so far as
-    /// it grows. Nil when the model didn't answer.
+    /// The scene partner's reply, streamed: `onText` gets the clean reply so far
+    /// as it grows (with any trailing `[mood]` tag stripped). Returns the
+    /// finished text and inline mood (when emitted), or nil when the model
+    /// didn't answer.
     static func partnerReply(
         scene: CoachScene,
         turns: [SceneTurn],
         setup: CoachModelSetup,
         onText: @escaping @Sendable (String) -> Void
-    ) async -> String? {
+    ) async -> (text: String, mood: PartnerMood?)? {
         let client = LocalLLM.client(for: setup.provider)
         let messages = CoachPartnerPrompt.chat(scene: scene, turns: turns).map { line in
             OllamaChatMessage(role: OllamaChatRole(rawValue: line.role.rawValue) ?? .user, content: line.content)
         }
+        let name = scene.partnerName
         do {
             let reply = try await client.chatStream(
                 baseURLString: setup.endpoint,
@@ -116,21 +125,27 @@ nonisolated enum CoachModels {
                 think: setup.provider.supportsThinkFlag ? false : nil,
                 temperature: 0.7,
                 numPredict: 160,
-                numContext: 8_192,
+                numContext: contextLength,
                 keepAlive: "15m",
-                onDelta: onText
+                onDelta: { raw in
+                    let withoutName = CoachPartnerPrompt.withoutName(raw, partnerName: name)
+                    let clean = CoachPartnerPrompt.strippingStreamingMoodTag(withoutName)
+                    if !clean.isEmpty {
+                        onText(clean)
+                    }
+                }
             )
-            // As written, so it stays in step with what streamed in; the
-            // session tidies it for the transcript.
-            let text = CoachPartnerPrompt.withoutName(reply, partnerName: scene.partnerName)
-            return text.isEmpty ? nil : text
+            let withoutName = CoachPartnerPrompt.withoutName(reply, partnerName: name)
+            let extracted = CoachPartnerPrompt.extractMood(from: withoutName)
+            return extracted.text.isEmpty ? nil : extracted
         } catch {
             Logger.dictation.info("Coach scene partner didn't answer: \(error.localizedDescription)")
             return nil
         }
     }
 
-    /// How the partner feels after its last line.
+    /// How the partner feels after its last line (fallback when the partner
+    /// omits the inline mood tag).
     static func partnerMood(scene: CoachScene, turns: [SceneTurn], setup: CoachModelSetup) async -> PartnerMood? {
         let client = LocalLLM.client(for: setup.provider)
         let reply = try? await client.generate(
@@ -143,16 +158,37 @@ nonisolated enum CoachModels {
             formatJSONSchema: CoachPartnerPrompt.moodSchema,
             temperature: 0,
             numPredict: 20,
-            numContext: 8_192,
+            numContext: contextLength,
             keepAlive: "15m"
         )
         return reply.flatMap(CoachPartnerPrompt.parseMood)
     }
 
-    /// Loads the scene model so its first reply isn't kept waiting.
+    /// Loads the scene model with the exact `contextLength` used during chat so
+    /// Turn 1 never triggers an Ollama runner reload.
     static func warmPartner(_ setup: CoachModelSetup) async {
         let client = LocalLLM.client(for: setup.provider)
-        _ = try? await client.warmModel(baseURLString: setup.endpoint, model: setup.sceneModel, timeoutMs: 60_000, keepAlive: "15m")
+        _ = try? await client.warmModel(
+            baseURLString: setup.endpoint,
+            model: setup.sceneModel,
+            timeoutMs: 60_000,
+            numContext: contextLength,
+            keepAlive: "15m"
+        )
+    }
+
+    /// Pre-loads the judge model with the exact `contextLength` used for
+    /// scoring and notes so reveal doesn't stall on a cold model load.
+    static func warmJudge(_ setup: CoachModelSetup) async {
+        guard judgeTrusted(setup) else { return }
+        let client = LocalLLM.client(for: setup.provider)
+        _ = try? await client.warmModel(
+            baseURLString: setup.endpoint,
+            model: setup.judgeModel,
+            timeoutMs: 60_000,
+            numContext: contextLength,
+            keepAlive: "10m"
+        )
     }
 
     /// The judge's answer to a question asked in its own words.
@@ -175,7 +211,7 @@ nonisolated enum CoachModels {
                 formatJSONSchema: CoachJudgePrompt.jsonSchema,
                 temperature: 0,
                 numPredict: 60,
-                numContext: 8_192,
+                numContext: contextLength,
                 keepAlive: "10m"
             )
             return CoachJudgePrompt.parse(reply)
@@ -199,7 +235,7 @@ nonisolated enum CoachModels {
                 formatJSONSchema: nil,
                 temperature: 0.6,
                 numPredict: 120,
-                numContext: 4_096,
+                numContext: contextLength,
                 keepAlive: "10m"
             )
             let note = CoachNoteGuard.cleaned(reply)

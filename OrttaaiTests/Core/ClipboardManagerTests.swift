@@ -174,4 +174,58 @@ final class ClipboardManagerTests: XCTestCase {
         XCTAssertNil(saved)
         XCTAssertLessThan(started.duration(to: .now), .milliseconds(100), "paste must not pay a second timeout for the same changeCount")
     }
+
+    func testContainsRemoteClipboardContentDetectsUniversalClipboardMarker() {
+        XCTAssertTrue(
+            ClipboardManager.containsRemoteClipboardContent(types: [
+                .string,
+                NSPasteboard.PasteboardType("com.apple.is-remote-clipboard")
+            ])
+        )
+        XCTAssertFalse(
+            ClipboardManager.containsRemoteClipboardContent(types: [.string, .rtf, .png])
+        )
+    }
+
+    @MainActor
+    func testSaveImmediatelySkipsRemoteUniversalClipboardWithoutBlocking() async {
+        pasteboard.clearContents()
+        let item = NSPasteboardItem()
+        item.setString("from iphone", forType: .string)
+        item.setData(Data([1]), forType: NSPasteboard.PasteboardType("com.apple.is-remote-clipboard"))
+        pasteboard.writeObjects([item])
+
+        let readCalled = OSAllocatedUnfairLock(initialState: false)
+        let manager = ClipboardManager(pasteboard: pasteboard, readItems: {
+            readCalled.withLock { $0 = true }
+            Thread.sleep(forTimeInterval: 1.5)
+            return []
+        })
+
+        let started = ContinuousClock.now
+        let saved = await manager.save(giveUpAfterMs: 500)
+
+        XCTAssertNil(saved, "Remote Universal Clipboard items must be skipped instead of triggering a Handoff fetch")
+        XCTAssertFalse(readCalled.withLock { $0 }, "Remote clipboard fast-path must never invoke item data reads")
+        XCTAssertLessThan(started.duration(to: .now), .milliseconds(50))
+    }
+
+    @MainActor
+    func testTimedOutChangeCountIsNotRetriedRepeatedly() async {
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let slow = ClipboardManager(pasteboard: pasteboard, readItems: {
+            calls.withLock { $0 += 1 }
+            Thread.sleep(forTimeInterval: 1.5)
+            return []
+        })
+
+        let first = await slow.save(giveUpAfterMs: 60)
+        XCTAssertNil(first)
+
+        let started = ContinuousClock.now
+        let second = await slow.save(giveUpAfterMs: 500)
+        XCTAssertNil(second)
+        XCTAssertLessThan(started.duration(to: .now), .milliseconds(50), "Same timed-out changeCount must return nil immediately")
+        XCTAssertEqual(calls.withLock { $0 }, 1, "Must not launch a second stuck read on the same changeCount")
+    }
 }

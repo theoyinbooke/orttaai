@@ -214,14 +214,16 @@ struct CoachSessionView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 case .ready, .recording:
-                    // Scrolls when the window is short; otherwise the window
-                    // takes the rep's height at its narrowest as its minimum
-                    // and lays it out far below the screen.
-                    ViewThatFits(in: .vertical) {
-                        doing
-                        ScrollView(showsIndicators: false) {
-                            doing.padding(.vertical, 24)
+                    if session.spoken {
+                        ViewThatFits(in: .vertical) {
+                            doing
+                            ScrollView(showsIndicators: false) {
+                                doing.padding(.vertical, 24)
+                            }
                         }
+                    } else {
+                        // Avoid ViewThatFits double-measuring TextEditor on every keystroke.
+                        doing.padding(.vertical, 8)
                     }
                 }
             }
@@ -351,15 +353,18 @@ struct CoachSessionView: View {
                             .frame(width: 280, height: 280)
                     }
                     Circle().stroke(Color.Orttaai.accent.opacity(0.22), lineWidth: 1.5)
-                        .frame(width: 200 + CGFloat(session.level) * 50, height: 200 + CGFloat(session.level) * 50)
+                        .frame(width: 200, height: 200)
+                        .scaleEffect(1 + CGFloat(session.level) * 0.25)
+                        .animation(.easeOut(duration: 0.06), value: session.level)
                     Circle().stroke(Color.Orttaai.accent.opacity(0.35), lineWidth: 1.5)
-                        .frame(width: 170 + CGFloat(session.level) * 30, height: 170 + CGFloat(session.level) * 30)
+                        .frame(width: 170, height: 170)
+                        .scaleEffect(1 + CGFloat(session.level) * 0.18)
+                        .animation(.easeOut(duration: 0.06), value: session.level)
                     Circle().fill(Color.Orttaai.accent).frame(width: 140, height: 140)
                     Image(systemName: recording ? "stop.fill" : "mic.fill")
                         .font(.system(size: 40, weight: .medium))
                         .foregroundStyle(Color.orttaai(light: "FFFFFF", dark: "1B1917"))
                 }
-                .animation(.easeOut(duration: 0.08), value: session.level)
                 .contentShape(Circle())
             }
             .buttonStyle(.plain)
@@ -386,32 +391,82 @@ struct CoachSessionView: View {
     }
 
     private var typing: some View {
-        let words = CoachCounting.wordCount(session.typed)
-        let sentences = CoachCounting.sentenceLengths(in: session.typed).count
-        return VStack(spacing: 16) {
-            HStack(spacing: 10) {
-                chip("\(words) \(words == 1 ? "word" : "words")")
-                chip("\(sentences) \(sentences == 1 ? "sentence" : "sentences")")
-                chip(session.plan.skill.drill)
+        PracticeTypingComposerView(
+            drillLabel: session.plan.skill.drill,
+            initialText: session.typed,
+            canSubmit: session.phase == .ready,
+            onSaveDraft: { session.typed = $0 },
+            onSubmit: { text in
+                session.typed = text
+                Task { await session.submitTyped() }
             }
-            TextEditor(text: $session.typed)
+        )
+    }
+
+    private func timeText(_ seconds: Double) -> String {
+        let total = Int(seconds)
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+}
+
+/// Self-contained typed practice composer: isolates per-keystroke state,
+/// focuses automatically on appear, and counts words/sentences in O(N) without
+/// allocating `Array(text)` or invalidating `CoachSessionView`.
+private struct PracticeTypingComposerView: View {
+    let drillLabel: String
+    let canSubmit: Bool
+    let onSaveDraft: (String) -> Void
+    let onSubmit: (String) -> Void
+
+    @State private var draft: String
+    @FocusState private var isFocused: Bool
+
+    init(
+        drillLabel: String,
+        initialText: String,
+        canSubmit: Bool,
+        onSaveDraft: @escaping (String) -> Void,
+        onSubmit: @escaping (String) -> Void
+    ) {
+        self.drillLabel = drillLabel
+        self.canSubmit = canSubmit
+        self.onSaveDraft = onSaveDraft
+        self.onSubmit = onSubmit
+        _draft = State(initialValue: initialText)
+    }
+
+    var body: some View {
+        let counts = Self.quickCounts(draft)
+        VStack(spacing: 16) {
+            HStack(spacing: 10) {
+                chip("\(counts.words) \(counts.words == 1 ? "word" : "words")")
+                chip("\(counts.sentences) \(counts.sentences == 1 ? "sentence" : "sentences")")
+                chip(drillLabel)
+            }
+            TextEditor(text: $draft)
                 .font(.system(size: 20, weight: .medium))
                 .scrollContentBackground(.hidden)
+                .focused($isFocused)
                 .padding(24)
-                .frame(maxWidth: 860, maxHeight: .infinity)
+                .frame(maxWidth: 860, minHeight: 160, maxHeight: .infinity)
                 .background(RoundedRectangle(cornerRadius: 28, style: .continuous).fill(Color.orttaai(light: "FFFFFF", dark: "1D1C1F")))
                 .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).stroke(CoachStyle.wash(0.10), lineWidth: 1))
                 .accessibilityLabel("Your attempt")
             HStack(spacing: 16) {
-                Text("Typed reps score what you wrote. Speak it to also hear your pace.")
+                Text("Typed reps score what you wrote. Press ⌘↩ to reveal.")
                     .font(CoachStyle.label)
                     .foregroundStyle(CoachStyle.ink3)
-                Button("Reveal") { Task { await session.submitTyped() } }
-                    .buttonStyle(CoachPrimaryButtonStyle())
-                    .disabled(words < 3)
-                    .keyboardShortcut(.return, modifiers: .command)
+                Button("Reveal") {
+                    guard canSubmit, counts.words >= 3 else { return }
+                    onSubmit(draft)
+                }
+                .buttonStyle(CoachPrimaryButtonStyle())
+                .disabled(!canSubmit || counts.words < 3)
+                .keyboardShortcut(.return, modifiers: .command)
             }
         }
+        .onAppear { isFocused = true }
+        .onDisappear { onSaveDraft(draft) }
     }
 
     private func chip(_ text: String) -> some View {
@@ -425,8 +480,31 @@ struct CoachSessionView: View {
             .overlay(Capsule().stroke(CoachStyle.wash(0.10), lineWidth: 1))
     }
 
-    private func timeText(_ seconds: Double) -> String {
-        let total = Int(seconds)
-        return String(format: "%d:%02d", total / 60, total % 60)
+    /// Single-pass UTF-8 word and sentence count without `Array(text)` allocation.
+    private static func quickCounts(_ text: String) -> (words: Int, sentences: Int) {
+        var words = 0
+        var sentences = 0
+        var inWord = false
+        var sentenceHasWord = false
+        for scalar in text.unicodeScalars {
+            if scalar.properties.isAlphabetic || scalar.properties.numericType != nil {
+                if !inWord {
+                    words += 1
+                    inWord = true
+                    sentenceHasWord = true
+                }
+            } else if inWord && (scalar == "'" || scalar == "\u{2019}") {
+                // Contractions/possessives stay inside the current word; standalone apostrophes don't start one.
+                continue
+            } else {
+                inWord = false
+                if (scalar == "." || scalar == "?" || scalar == "!" || scalar == "\n"), sentenceHasWord {
+                    sentences += 1
+                    sentenceHasWord = false
+                }
+            }
+        }
+        if sentenceHasWord { sentences += 1 }
+        return (words, sentences)
     }
 }

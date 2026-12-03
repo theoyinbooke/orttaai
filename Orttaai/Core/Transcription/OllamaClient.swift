@@ -623,6 +623,22 @@ actor OllamaClient: LocalLLMServing {
         timeoutMs: Int = 35_000,
         keepAlive: String = "5m"
     ) async throws -> Int {
+        try await warmModel(
+            baseURLString: baseURLString,
+            model: model,
+            timeoutMs: timeoutMs,
+            numContext: nil,
+            keepAlive: keepAlive
+        )
+    }
+
+    func warmModel(
+        baseURLString: String,
+        model: String,
+        timeoutMs: Int = 35_000,
+        numContext: Int?,
+        keepAlive: String = "5m"
+    ) async throws -> Int {
         try requireLocalModel(model)
         let startedAt = Date()
         _ = try await generate(
@@ -633,6 +649,7 @@ actor OllamaClient: LocalLLMServing {
             think: false,
             temperature: 0,
             numPredict: 8,
+            numContext: numContext,
             keepAlive: keepAlive
         )
         return Int(Date().timeIntervalSince(startedAt) * 1_000)

@@ -3,6 +3,7 @@
 
 import CoachCore
 import Foundation
+import os
 
 extension Notification.Name {
     /// Posted when Coach is switched on or off, or an app's choice changes.
@@ -28,11 +29,34 @@ nonisolated enum CoachPreferences {
         UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true
     }
 
+    private struct DecodedCache {
+        var overridesRaw: String?
+        var overridesValue: [String: CoachAppRule] = [:]
+        var personasRaw: String?
+        var personasValue: [CoachMode: CoachPersona] = [:]
+        var judgeGradesRaw: Data?
+        var judgeGradesValue: [String: JudgeGrade] = [:]
+    }
+    private static let cache = OSAllocatedUnfairLock(initialState: DecodedCache())
+
     /// App key (`CoachAppCatalog.key`) → the person's choice.
     static var overrides: [String: CoachAppRule] {
-        guard let data = UserDefaults.standard.string(forKey: overridesKey)?.data(using: .utf8),
-              let raw = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
-        return raw.compactMapValues(CoachAppRule.init(rawValue:))
+        let rawString = UserDefaults.standard.string(forKey: overridesKey)
+        return cache.withLock { state in
+            if state.overridesRaw == rawString {
+                return state.overridesValue
+            }
+            let decoded: [String: CoachAppRule]
+            if let data = rawString?.data(using: .utf8),
+               let raw = try? JSONDecoder().decode([String: String].self, from: data) {
+                decoded = raw.compactMapValues(CoachAppRule.init(rawValue:))
+            } else {
+                decoded = [:]
+            }
+            state.overridesRaw = rawString
+            state.overridesValue = decoded
+            return decoded
+        }
     }
 
     static var offKeys: Set<String> {
@@ -56,13 +80,24 @@ nonisolated enum CoachPreferences {
 
     /// The coach for each way of talking; Mentor unless chosen.
     static var personas: [CoachMode: CoachPersona] {
-        guard let data = UserDefaults.standard.string(forKey: personasKey)?.data(using: .utf8),
-              let raw = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
-        var result: [CoachMode: CoachPersona] = [:]
-        for (mode, persona) in raw {
-            if let mode = CoachMode(rawValue: mode), let persona = CoachPersona(rawValue: persona) { result[mode] = persona }
+        let rawString = UserDefaults.standard.string(forKey: personasKey)
+        return cache.withLock { state in
+            if state.personasRaw == rawString {
+                return state.personasValue
+            }
+            var result: [CoachMode: CoachPersona] = [:]
+            if let data = rawString?.data(using: .utf8),
+               let raw = try? JSONDecoder().decode([String: String].self, from: data) {
+                for (mode, persona) in raw {
+                    if let mode = CoachMode(rawValue: mode), let persona = CoachPersona(rawValue: persona) {
+                        result[mode] = persona
+                    }
+                }
+            }
+            state.personasRaw = rawString
+            state.personasValue = result
+            return result
         }
-        return result
     }
 
     static func persona(for mode: CoachMode?) -> CoachPersona {
@@ -92,9 +127,16 @@ nonisolated enum CoachPreferences {
 
     /// How each model did on Coach's judge check, by model name.
     static var judgeGrades: [String: JudgeGrade] {
-        guard let data = UserDefaults.standard.data(forKey: judgeGradesKey),
-              let grades = try? JSONDecoder().decode([String: JudgeGrade].self, from: data) else { return [:] }
-        return grades
+        let rawData = UserDefaults.standard.data(forKey: judgeGradesKey)
+        return cache.withLock { state in
+            if state.judgeGradesRaw == rawData {
+                return state.judgeGradesValue
+            }
+            let decoded = rawData.flatMap { try? JSONDecoder().decode([String: JudgeGrade].self, from: $0) } ?? [:]
+            state.judgeGradesRaw = rawData
+            state.judgeGradesValue = decoded
+            return decoded
+        }
     }
 
     /// A model's grade against the examples in use now.

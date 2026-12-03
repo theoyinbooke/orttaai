@@ -62,6 +62,9 @@ struct InjectionTelemetry: Sendable {
     let method: InjectionMethod
     /// Number of synthetic paste attempts made (0 when paste was skipped).
     let pasteAttempts: Int
+    /// Confirmed post-paste field snapshot, when available, so EditLearningWatcher
+    /// can start watching without issuing redundant AX reads.
+    let confirmedFieldRead: FocusedFieldRead?
 
     init(
         appActivationMs: Int,
@@ -69,7 +72,8 @@ struct InjectionTelemetry: Sendable {
         totalInjectionMs: Int,
         targetBundleID: String?,
         method: InjectionMethod = .paste,
-        pasteAttempts: Int = 1
+        pasteAttempts: Int = 1,
+        confirmedFieldRead: FocusedFieldRead? = nil
     ) {
         self.appActivationMs = appActivationMs
         self.clipboardRestoreDelayMs = clipboardRestoreDelayMs
@@ -77,6 +81,7 @@ struct InjectionTelemetry: Sendable {
         self.targetBundleID = targetBundleID
         self.method = method
         self.pasteAttempts = pasteAttempts
+        self.confirmedFieldRead = confirmedFieldRead
     }
 }
 
@@ -85,6 +90,10 @@ protocol TextInjecting: AnyObject {
     /// Pre-snapshots the current pasteboard while recording so paste time
     /// doesn't wait on slow or Universal Clipboard reads.
     func prepareClipboardSnapshot()
+    /// Awaits any deferred clipboard restore from an earlier paste before
+    /// another subsystem (such as Voice Edit selection capture) touches the
+    /// system pasteboard.
+    func flushPendingClipboardRestore() async
     func inject(text: String, targetApp: NSRunningApplication?) async -> InjectionResult
     /// The same, for text that replaces a selection. When the paste had to
     /// wait for the app to come back to the front, `confirmAfterWaiting` is
@@ -100,6 +109,7 @@ protocol TextInjecting: AnyObject {
 extension TextInjecting {
     var lastInjectionTelemetry: InjectionTelemetry? { nil }
     func prepareClipboardSnapshot() {}
+    func flushPendingClipboardRestore() async {}
 
     func inject(
         text: String,
@@ -124,17 +134,31 @@ final class TextInjectionService: TextInjecting {
     private let isInFront: (NSRunningApplication) -> Bool
     private let requestFront: (NSRunningApplication) -> Void
     private let returnTimeoutMs: Int
+    private let deferInconclusiveRestore: Bool
     private(set) var lastInjectionTelemetry: InjectionTelemetry?
     private var adaptiveTimingByApp: [String: AdaptiveInjectionTiming] = [:]
+    private var pendingClipboardRestore: Task<Void, Never>?
+    private var pendingClipboardRestoreID: UUID?
+    private var pendingSnapshotPrep: Task<Void, Never>?
 
     /// Extra verification polls after the first read reports a failed paste,
     /// covering apps that commit the pasted text a beat late.
     static let verificationRetryPolls = 3
     static let verificationPollIntervalNs: UInt64 = 40_000_000 // 40ms
-    /// While waiting for a paste to land, the field is first read this soon
-    /// after the paste chord, then every `pasteDeliveryPollMs`.
-    static let pasteDeliveryFirstCheckMs = 15
-    static let pasteDeliveryPollMs = 10
+    /// While waiting for a paste to land, AXObserver wakes immediately on
+    /// value/selection changes; when no notification arrives, the fallback
+    /// checks this soon after Cmd+V, then every `pasteDeliveryPollMs`.
+    static let pasteDeliveryFirstCheckMs = 5
+    static let pasteDeliveryPollMs = 5
+    /// Grace window for elements reporting `value == ""` (either an empty
+    /// Electron/native input waiting to render the paste, or a terminal like
+    /// Ghostty/cmux that always reports `""`). Gives AXObserver time to catch
+    /// real empty-box pastes without stalling terminals for the full budget.
+    static let emptyFieldObservationBudgetMs = 45
+    static let codexEmptyFieldObservationBudgetMs = 60
+    /// Saved clipboards larger than this (e.g. screenshots) are restored on a
+    /// background task off MainActor instead of blocking paste return.
+    static let asyncClipboardRestoreByteThreshold = 64_000
     static let codexBundleID = "com.openai.codex"
     /// How long the transcript stays on Codex's clipboard after the paste
     /// when the field doesn't show it sooner. Measured in October 2026,
@@ -160,7 +184,8 @@ final class TextInjectionService: TextInjecting {
         },
         isInFront: @escaping (NSRunningApplication) -> Bool = { $0.isActive },
         requestFront: @escaping (NSRunningApplication) -> Void = { _ = $0.activate() },
-        returnTimeoutMs: Int = TextInjectionService.targetReturnTimeoutMs
+        returnTimeoutMs: Int = TextInjectionService.targetReturnTimeoutMs,
+        deferInconclusiveRestore: Bool = true
     ) {
         self.clipboard = clipboard
         self.inspector = inspector
@@ -169,6 +194,7 @@ final class TextInjectionService: TextInjecting {
         self.isInFront = isInFront
         self.requestFront = requestFront
         self.returnTimeoutMs = returnTimeoutMs
+        self.deferInconclusiveRestore = deferInconclusiveRestore
     }
 
     // MARK: - Secure-field policy (pure decision logic)
@@ -276,7 +302,31 @@ final class TextInjectionService: TextInjecting {
     }
 
     func prepareClipboardSnapshot() {
+        pendingSnapshotPrep?.cancel()
+        pendingSnapshotPrep = nil
+        if let pendingRestore = pendingClipboardRestore {
+            // Wait for the previous paste's deferred restore to finish so we
+            // snapshot the user's restored clipboard, not the prior transcript.
+            pendingSnapshotPrep = Task { [weak self] in
+                await pendingRestore.value
+                guard !Task.isCancelled, let self else { return }
+                self.clipboard.prepareSnapshot()
+            }
+            return
+        }
         clipboard.prepareSnapshot()
+    }
+
+    /// Awaits any deferred background clipboard restore from an earlier paste.
+    func flushPendingClipboardRestore() async {
+        pendingSnapshotPrep?.cancel()
+        pendingSnapshotPrep = nil
+        if let pendingRestore = pendingClipboardRestore {
+            await pendingRestore.value
+            if pendingClipboardRestore == pendingRestore {
+                pendingClipboardRestore = nil
+            }
+        }
     }
 
     func inject(text: String, targetApp: NSRunningApplication? = nil) async -> InjectionResult {
@@ -288,6 +338,8 @@ final class TextInjectionService: TextInjecting {
         targetApp: NSRunningApplication?,
         confirmAfterWaiting: (() async -> Bool)?
     ) async -> InjectionResult {
+        await flushPendingClipboardRestore()
+
         let injectionStart = CFAbsoluteTimeGetCurrent()
         lastInjectionTelemetry = nil
         // Each step's time, for the timing line logged at the end.
@@ -299,13 +351,12 @@ final class TextInjectionService: TextInjecting {
         }
 
         // Step 1: Check for a secure field before touching the clipboard.
-        // Use the target app (captured at recording start) so we check
-        // the correct app, not whatever happens to be frontmost now.
+        // Reuse a single FocusedElementSession when available so we don't
+        // traverse kAXFocusedUIElementAttribute repeatedly or double a 3.0 s timeout.
         let appToActivate = targetApp ?? NSWorkspace.shared.frontmostApplication
         let targetPid = appToActivate?.processIdentifier
-        let secureAssessment = Self.assessSecureField(
-            inspector.focusedElementDetails(processIdentifier: targetPid)
-        )
+        var (focusSession, detailsInspection) = acquireFocusSession(processIdentifier: targetPid)
+        var secureAssessment = Self.assessSecureField(detailsInspection)
         if secureAssessment == .blocked {
             Logger.injection.info("Blocked: focused element is a secure text field")
             return .blockedSecureField
@@ -316,7 +367,7 @@ final class TextInjectionService: TextInjecting {
         var saved = await clipboard.save(giveUpAfterMs: ClipboardManager.saveLimitMs)
         if saved == nil {
             Logger.injection.warning(
-                "Saving the clipboard took over \(ClipboardManager.saveLimitMs) ms; pasting without it, so the transcript stays on the clipboard"
+                "Clipboard was skipped (remote Universal Clipboard or >\(ClipboardManager.saveLimitMs) ms); pasting without restore"
             )
         }
         clipboard.setString(text)
@@ -344,10 +395,12 @@ final class TextInjectionService: TextInjecting {
                 returnWaitMs = await waitForReturn(of: app)
                 if isInFront(app) {
                     // Meanwhile another field may have been focused, or
-                    // something else copied: check the field again, and stage
-                    // the transcript again over the newer copy, which goes
-                    // back afterwards instead.
-                    if Self.assessSecureField(inspector.focusedElementDetails(processIdentifier: targetPid)) == .blocked {
+                    // something else copied: re-acquire focus session, check
+                    // the field again, and re-stage if clipboard changed.
+                    let refreshed = acquireFocusSession(processIdentifier: targetPid)
+                    focusSession = refreshed.session
+                    secureAssessment = Self.assessSecureField(refreshed.details)
+                    if secureAssessment == .blocked {
                         restoreClipboardIfUnchanged(saved, expectedChangeCount: stagedClipboardChangeCount)
                         Logger.injection.info("Blocked: focused element is a secure text field")
                         return .blockedSecureField
@@ -362,6 +415,18 @@ final class TextInjectionService: TextInjecting {
                         clipboard.setString(text)
                         stagedClipboardChangeCount = clipboard.changeCount
                     }
+                }
+            } else if !wasInFront {
+                // Activation just brought the app forward: an inactive app can
+                // report a window container instead of the real input element,
+                // so refresh the focus session and re-check the secure guard.
+                let refreshed = acquireFocusSession(processIdentifier: targetPid)
+                focusSession = refreshed.session
+                secureAssessment = Self.assessSecureField(refreshed.details)
+                if secureAssessment == .blocked {
+                    restoreClipboardIfUnchanged(saved, expectedChangeCount: stagedClipboardChangeCount)
+                    Logger.injection.info("Blocked: focused element is a secure text field")
+                    return .blockedSecureField
                 }
             }
             guard isInFront(app) else {
@@ -385,13 +450,19 @@ final class TextInjectionService: TextInjecting {
         // Step 5: Snapshot the focused element's text so verification can
         // detect "nothing changed" after the synthetic paste.
         let activationStepMs = stepMs()
-        let preSnapshot = inspector.focusedElementTextSnapshot(processIdentifier: targetPid)
+        let readSnapshot: () -> AXInspection<FocusedTextSnapshot> = { [inspector] in
+            focusSession?.readTextSnapshot() ?? inspector.focusedElementTextSnapshot(processIdentifier: targetPid)
+        }
+        let preSnapshot = readSnapshot()
         let snapshotMs = stepMs()
 
-        // Step 6: Paste + bounded verification, with one activation+paste retry.
+        // Step 6: Paste + event-driven AXObserver verification, with one
+        // activation+paste retry.
         var restoreDelayMs = 0
         var pasteWaitMs = 0
+        var deferredRestoreDelayMs = 0
         var verdict: PasteVerificationOutcome = .failed
+        var confirmedSnapshot: FocusedTextSnapshot?
         var pasteAttempts = 0
         var method: InjectionMethod = .paste
         var settleMs = 0
@@ -404,6 +475,14 @@ final class TextInjectionService: TextInjecting {
                     appToActivate,
                     timeoutMs: timingProfile.activationTimeoutMs
                 )
+                let refreshed = acquireFocusSession(processIdentifier: targetPid)
+                focusSession = refreshed.session
+                secureAssessment = Self.assessSecureField(refreshed.details)
+                if secureAssessment == .blocked {
+                    restoreClipboardIfUnchanged(saved, expectedChangeCount: stagedClipboardChangeCount)
+                    Logger.injection.info("Blocked: focused element is a secure text field")
+                    return .blockedSecureField
+                }
             }
 
             // Brief stabilization delay after activation so the window server
@@ -422,9 +501,26 @@ final class TextInjectionService: TextInjecting {
             }
             if attempt == 1 { settleMs = stepMs() }
 
-            keyPoster.postPasteChord()
+            // Attach AXObserver BEFORE Cmd+V so the instant the target app
+            // mutates its text field or selection we wake without waiting on a
+            // polling interval. Skip when AX couldn't read any text attribute
+            // (`.axError` or both value/selectedText nil) to avoid wasted IPCs.
+            let changeSignal = PasteChangeSignal()
+            let canObserveField: Bool = {
+                if case .value(let snap) = preSnapshot {
+                    return snap.value != nil || snap.selectedText != nil
+                }
+                return false
+            }()
+            let observation = canObserveField ? focusSession?.observeChanges {
+                changeSignal.signal()
+            } : nil
+            defer { observation?.invalidate() }
+
+            await keyPoster.postPasteChordAsync()
             pasteAttempts += 1
 
+            let canDeferRestore = deferInconclusiveRestore && saved != nil
             if unverifiedPolicy == .guardedRestoreAfterUnverifiedSuccess {
                 // The clipboard goes back as soon as the text shows up in the
                 // field, or after Codex's budget. Codex is never pasted twice:
@@ -434,11 +530,17 @@ final class TextInjectionService: TextInjecting {
                 let delivery = await awaitPasteDelivery(
                     expectedText: text,
                     pre: preSnapshot,
-                    pid: targetPid,
+                    readSnapshot: readSnapshot,
+                    changeSignal: changeSignal,
                     budgetMs: Self.codexPasteBudgetMs,
-                    verifiesAfterBudget: false
+                    emptyObservationBudgetMs: Self.codexEmptyFieldObservationBudgetMs,
+                    verifiesAfterBudget: false,
+                    hasSavedClipboard: saved != nil,
+                    canDeferInconclusiveRestore: canDeferRestore
                 )
                 pasteWaitMs += delivery.waitedMs
+                deferredRestoreDelayMs = delivery.deferredRestoreDelayMs
+                confirmedSnapshot = delivery.confirmedSnapshot
                 verdict = delivery.outcome == .confirmed ? .confirmed : .inconclusive
                 break
             }
@@ -451,9 +553,18 @@ final class TextInjectionService: TextInjecting {
             )
             restoreDelayMs += delay
             let delivery = await awaitPasteDelivery(
-                expectedText: text, pre: preSnapshot, pid: targetPid, budgetMs: delay
+                expectedText: text,
+                pre: preSnapshot,
+                readSnapshot: readSnapshot,
+                changeSignal: changeSignal,
+                budgetMs: delay,
+                emptyObservationBudgetMs: Self.emptyFieldObservationBudgetMs,
+                hasSavedClipboard: saved != nil,
+                canDeferInconclusiveRestore: canDeferRestore
             )
             pasteWaitMs += delivery.waitedMs
+            deferredRestoreDelayMs = delivery.deferredRestoreDelayMs
+            confirmedSnapshot = delivery.confirmedSnapshot
             verdict = delivery.outcome
             if verdict != .failed { break }
         }
@@ -461,8 +572,11 @@ final class TextInjectionService: TextInjecting {
         // Step 7: Fallbacks — AX insertion, then typed unicode keystrokes.
         if verdict == .failed {
             Logger.injection.warning("Paste retry failed verification; attempting AX insertion")
-            if inspector.insertTextAtFocus(text, processIdentifier: targetPid) {
-                verdict = await verifyInjection(expectedText: text, pre: preSnapshot, pid: targetPid)
+            let inserted = focusSession?.insertText(text) ?? inspector.insertTextAtFocus(text, processIdentifier: targetPid)
+            if inserted {
+                let verification = await verifyInjection(expectedText: text, pre: preSnapshot, readSnapshot: readSnapshot)
+                verdict = verification.outcome
+                confirmedSnapshot = verification.confirmedSnapshot
                 if verdict != .failed {
                     method = .axInsert
                 }
@@ -473,7 +587,9 @@ final class TextInjectionService: TextInjecting {
             Logger.injection.warning("AX insertion failed; attempting typed keystrokes")
             keyPoster.postTypedText(text)
             try? await Task.sleep(nanoseconds: 60_000_000) // 60ms for events to land
-            verdict = await verifyInjection(expectedText: text, pre: preSnapshot, pid: targetPid)
+            let verification = await verifyInjection(expectedText: text, pre: preSnapshot, readSnapshot: readSnapshot)
+            verdict = verification.outcome
+            confirmedSnapshot = verification.confirmedSnapshot
             if verdict != .failed {
                 method = .typed
             }
@@ -487,12 +603,26 @@ final class TextInjectionService: TextInjecting {
             activationSucceeded: activationSucceeded
         )
 
+        let confirmedFieldRead: FocusedFieldRead? = {
+            guard verdict == .confirmed,
+                  secureAssessment == .allowedInspectedNormal,
+                  let elementID = focusSession?.elementID,
+                  let snapshot = confirmedSnapshot,
+                  let fieldText = snapshot.value else { return nil }
+            return FocusedFieldRead(
+                elementID: elementID,
+                isSecure: false,
+                text: fieldText,
+                caretUTF16: snapshot.selectedRange.map { $0.location + $0.length }
+            )
+        }()
+
         let injectionMs = Int((CFAbsoluteTimeGetCurrent() - injectionStart) * 1000)
         // Numbers only, kept by the system log (notice level), for measuring
         // where a paste's time goes: `log show --predicate 'subsystem ==
         // "com.orttaai.app" AND category == "injection"'`.
         Logger.injection.notice(
-            "Paste into \(targetBundleID ?? "?", privacy: .public): password check \(secureCheckMs) ms, clipboard save \(clipboardSaveMs) ms, activation \(activationStepMs) ms (\(wasInFront ? "already in front" : "brought to front", privacy: .public)), snapshot \(snapshotMs) ms, settle \(settleMs) ms, paste to confirmation \(pasteWaitMs) ms (\(String(describing: verdict), privacy: .public)), total \(injectionMs) ms"
+            "Paste into \(targetBundleID ?? "?", privacy: .public): password check \(secureCheckMs) ms, clipboard save \(clipboardSaveMs) ms, activation \(activationStepMs) ms (\(wasInFront ? "already in front" : "brought to front", privacy: .public)), snapshot \(snapshotMs) ms, settle \(settleMs) ms, paste to confirmation \(pasteWaitMs) ms (\(String(describing: verdict), privacy: .public)), deferred restore \(deferredRestoreDelayMs) ms, total \(injectionMs) ms"
         )
 
         if verdict == .failed {
@@ -518,10 +648,26 @@ final class TextInjectionService: TextInjecting {
             // Codex has read the clipboard by then, so the single paste counts
             // as sent. Restore the prior clipboard only if no app or nearby
             // device replaced it in the meantime.
-            let clipboardRestored = restoreClipboardIfUnchanged(
-                saved,
-                expectedChangeCount: stagedClipboardChangeCount
-            )
+            let savedBytes = saved?.reduce(0) { $0 + $1.totalByteCount } ?? 0
+            let isLargeClipboard = savedBytes > Self.asyncClipboardRestoreByteThreshold
+            if deferredRestoreDelayMs > 0 || isLargeClipboard {
+                scheduleClipboardRestore(
+                    saved,
+                    expectedChangeCount: stagedClipboardChangeCount,
+                    delayMs: deferredRestoreDelayMs,
+                    offloadLargeWrite: isLargeClipboard
+                )
+            } else {
+                let clipboardRestored = restoreClipboardIfUnchanged(
+                    saved,
+                    expectedChangeCount: stagedClipboardChangeCount
+                )
+                if clipboardRestored {
+                    Logger.injection.info(
+                        "Codex paste sent but not seen in the field within \(Self.codexPasteBudgetMs) ms. Prior clipboard restored"
+                    )
+                }
+            }
             lastInjectionTelemetry = InjectionTelemetry(
                 appActivationMs: activationMs + returnWaitMs,
                 clipboardRestoreDelayMs: pasteWaitMs,
@@ -530,19 +676,25 @@ final class TextInjectionService: TextInjecting {
                 method: .unverifiedPaste,
                 pasteAttempts: pasteAttempts
             )
-            if clipboardRestored {
-                Logger.injection.info(
-                    "Codex paste sent but not seen in the field within \(Self.codexPasteBudgetMs) ms. Prior clipboard restored"
-                )
-            }
             return .success(method: .unverifiedPaste)
         }
 
         // Step 8: Restore pasteboard after a verified/assumed-good injection.
-        restoreClipboardIfUnchanged(
-            saved,
-            expectedChangeCount: stagedClipboardChangeCount
-        )
+        let savedBytes = saved?.reduce(0) { $0 + $1.totalByteCount } ?? 0
+        let isLargeClipboard = savedBytes > Self.asyncClipboardRestoreByteThreshold
+        if deferredRestoreDelayMs > 0 || isLargeClipboard {
+            scheduleClipboardRestore(
+                saved,
+                expectedChangeCount: stagedClipboardChangeCount,
+                delayMs: deferredRestoreDelayMs,
+                offloadLargeWrite: isLargeClipboard
+            )
+        } else {
+            restoreClipboardIfUnchanged(
+                saved,
+                expectedChangeCount: stagedClipboardChangeCount
+            )
+        }
 
         lastInjectionTelemetry = InjectionTelemetry(
             appActivationMs: activationMs + returnWaitMs,
@@ -550,13 +702,60 @@ final class TextInjectionService: TextInjecting {
             totalInjectionMs: injectionMs,
             targetBundleID: targetBundleID,
             method: method,
-            pasteAttempts: pasteAttempts
+            pasteAttempts: pasteAttempts,
+            confirmedFieldRead: confirmedFieldRead
         )
 
         Logger.injection.info(
             "Text injected via \(method.rawValue, privacy: .public): \(text.prefix(50))... [activation=\(activationMs)ms, restoreDelay=\(restoreDelayMs)ms, total=\(injectionMs)ms, verification=\(String(describing: verdict), privacy: .public)]"
         )
         return .success(method: method)
+    }
+
+    private func acquireFocusSession(
+        processIdentifier: pid_t?
+    ) -> (session: (any FocusedElementSession)?, details: AXInspection<FocusedElementDetails>) {
+        switch inspector.beginFocusedElementSession(processIdentifier: processIdentifier) {
+        case .session(let session):
+            return (session, session.details)
+        case .unavailable:
+            return (nil, .axError)
+        case .unsupported:
+            return (nil, inspector.focusedElementDetails(processIdentifier: processIdentifier))
+        }
+    }
+
+    private func scheduleClipboardRestore(
+        _ saved: [ClipboardManager.SavedItem]?,
+        expectedChangeCount: Int,
+        delayMs: Int,
+        offloadLargeWrite: Bool = false
+    ) {
+        guard let saved else { return }
+        let restoreID = UUID()
+        pendingClipboardRestoreID = restoreID
+        pendingClipboardRestore = Task { @MainActor [weak self] in
+            if delayMs > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
+            }
+            guard let self else { return }
+            if offloadLargeWrite {
+                let restored = await self.clipboard.restoreInBackgroundIfUnchanged(
+                    saved,
+                    expectedChangeCount: expectedChangeCount
+                )
+                if !restored {
+                    Logger.injection.info(
+                        "Clipboard changed after transcript staging; preserving newer contents"
+                    )
+                }
+            } else {
+                self.restoreClipboardIfUnchanged(saved, expectedChangeCount: expectedChangeCount)
+            }
+            if self.pendingClipboardRestoreID == restoreID {
+                self.pendingClipboardRestore = nil
+            }
+        }
     }
 
     /// Restores the clipboard only while the transcript staged by this
@@ -581,19 +780,29 @@ final class TextInjectionService: TextInjecting {
 
     // MARK: - Verification
 
-    /// Waits up to `budgetMs` for the paste to land. Text that shows up in the
-    /// field means the app has read the pasteboard, so the clipboard can be
-    /// restored straight away rather than after the whole budget. A field
-    /// Accessibility can't read gives no such signal and waits the budget
-    /// out, as before; a field that still lacks the text when the budget ends
-    /// gets the usual verification polls, unless `verifiesAfterBudget` is off.
+    private struct PasteDeliveryResult {
+        let outcome: PasteVerificationOutcome
+        let waitedMs: Int
+        let confirmedSnapshot: FocusedTextSnapshot?
+        let deferredRestoreDelayMs: Int
+    }
+
+    /// Waits up to `budgetMs` for the paste to land, waking immediately when
+    /// `changeSignal` fires from AXObserver instead of waiting out a poll tick.
+    /// When the element can't be verified (`.inconclusive`) and deferred
+    /// restore is enabled, returns immediately so the caller hands control back
+    /// while clipboard restore finishes cleanly after `remaining` ms.
     private func awaitPasteDelivery(
         expectedText: String,
         pre: AXInspection<FocusedTextSnapshot>,
-        pid: pid_t?,
+        readSnapshot: () -> AXInspection<FocusedTextSnapshot>,
+        changeSignal: PasteChangeSignal,
         budgetMs: Int,
-        verifiesAfterBudget: Bool = true
-    ) async -> (outcome: PasteVerificationOutcome, waitedMs: Int) {
+        emptyObservationBudgetMs: Int = TextInjectionService.emptyFieldObservationBudgetMs,
+        verifiesAfterBudget: Bool = true,
+        hasSavedClipboard: Bool = true,
+        canDeferInconclusiveRestore: Bool = false
+    ) async -> PasteDeliveryResult {
         let start = CFAbsoluteTimeGetCurrent()
         func elapsedMs() -> Int { Int((CFAbsoluteTimeGetCurrent() - start) * 1000) }
         func sleep(_ ms: Int) async {
@@ -601,23 +810,103 @@ final class TextInjectionService: TextInjecting {
             try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
         }
 
-        await sleep(min(budgetMs, Self.pasteDeliveryFirstCheckMs))
+        await changeSignal.wait(upToMs: min(budgetMs, Self.pasteDeliveryFirstCheckMs))
+        var previousReadStartedAt: CFAbsoluteTime = 0
+        let emptyGraceCapMs = min(budgetMs, emptyObservationBudgetMs)
+
         while true {
-            let post = inspector.focusedElementTextSnapshot(processIdentifier: pid)
+            let readStartedAt = CFAbsoluteTimeGetCurrent()
+            let post = readSnapshot()
             let outcome = Self.evaluatePasteVerification(pre: pre, post: post, expectedText: expectedText)
-            let remaining = budgetMs - elapsedMs()
+            let elapsed = elapsedMs()
+            let remaining = budgetMs - elapsed
+
+            let sincePreviousRead = readStartedAt - previousReadStartedAt
+            previousReadStartedAt = readStartedAt
+
             switch outcome {
             case .confirmed:
-                return (.confirmed, elapsedMs())
+                let snapshot: FocusedTextSnapshot? = if case .value(let value) = post { value } else { nil }
+                return PasteDeliveryResult(
+                    outcome: .confirmed,
+                    waitedMs: elapsed,
+                    confirmedSnapshot: snapshot,
+                    deferredRestoreDelayMs: 0
+                )
             case .inconclusive:
+                // An empty string (`value == ""`) may be an empty Electron/native
+                // text field whose paste hasn't rendered yet, OR a terminal
+                // (Ghostty/cmux) that always reports `""`. Give AXObserver up to
+                // `emptyGraceCapMs` to catch real pastes before concluding it's
+                // inconclusive (never retrying so terminals never double-paste).
+                let isEmptyStringValue: Bool = {
+                    if case .value(let snap) = post, snap.value == "" {
+                        return true
+                    }
+                    return false
+                }()
+                let emptyGraceRemaining = emptyGraceCapMs - elapsed
+                if isEmptyStringValue, emptyGraceRemaining > 0 {
+                    if sincePreviousRead < 0.0015 {
+                        await sleep(min(emptyGraceRemaining, 2))
+                    } else {
+                        await changeSignal.wait(upToMs: min(emptyGraceRemaining, Self.pasteDeliveryPollMs))
+                    }
+                    continue
+                }
+
+                if !hasSavedClipboard {
+                    // Nothing to restore, so waiting out the remaining budget does nothing.
+                    return PasteDeliveryResult(
+                        outcome: .inconclusive,
+                        waitedMs: elapsed,
+                        confirmedSnapshot: nil,
+                        deferredRestoreDelayMs: 0
+                    )
+                }
+                if canDeferInconclusiveRestore {
+                    return PasteDeliveryResult(
+                        outcome: .inconclusive,
+                        waitedMs: elapsed,
+                        confirmedSnapshot: nil,
+                        deferredRestoreDelayMs: max(0, remaining)
+                    )
+                }
                 await sleep(remaining)
-                return (.inconclusive, elapsedMs())
+                return PasteDeliveryResult(
+                    outcome: .inconclusive,
+                    waitedMs: elapsedMs(),
+                    confirmedSnapshot: nil,
+                    deferredRestoreDelayMs: 0
+                )
             case .failed:
                 guard remaining > 0 else {
-                    guard verifiesAfterBudget else { return (.failed, elapsedMs()) }
-                    return (await verifyInjection(expectedText: expectedText, pre: pre, pid: pid), elapsedMs())
+                    guard verifiesAfterBudget else {
+                        return PasteDeliveryResult(
+                            outcome: .failed,
+                            waitedMs: elapsed,
+                            confirmedSnapshot: nil,
+                            deferredRestoreDelayMs: 0
+                        )
+                    }
+                    let finalCheck = await verifyInjection(
+                        expectedText: expectedText,
+                        pre: pre,
+                        readSnapshot: readSnapshot
+                    )
+                    return PasteDeliveryResult(
+                        outcome: finalCheck.outcome,
+                        waitedMs: elapsedMs(),
+                        confirmedSnapshot: finalCheck.confirmedSnapshot,
+                        deferredRestoreDelayMs: 0
+                    )
                 }
-                await sleep(min(remaining, Self.pasteDeliveryPollMs))
+                if sincePreviousRead < 0.0015 {
+                    // Guard against chatty AX notification bursts spinning IPC.
+                    await sleep(min(remaining, 2))
+                } else {
+                    await changeSignal.wait(upToMs: min(remaining, Self.pasteDeliveryPollMs))
+                }
             }
         }
     }
@@ -627,14 +916,15 @@ final class TextInjectionService: TextInjecting {
     private func verifyInjection(
         expectedText: String,
         pre: AXInspection<FocusedTextSnapshot>,
-        pid: pid_t?
-    ) async -> PasteVerificationOutcome {
+        readSnapshot: () -> AXInspection<FocusedTextSnapshot>
+    ) async -> (outcome: PasteVerificationOutcome, confirmedSnapshot: FocusedTextSnapshot?) {
         var polls = 0
         while true {
-            let post = inspector.focusedElementTextSnapshot(processIdentifier: pid)
+            let post = readSnapshot()
             let outcome = Self.evaluatePasteVerification(pre: pre, post: post, expectedText: expectedText)
             if outcome != .failed || polls >= Self.verificationRetryPolls {
-                return outcome
+                let snapshot: FocusedTextSnapshot? = if outcome == .confirmed, case .value(let value) = post { value } else { nil }
+                return (outcome, snapshot)
             }
             polls += 1
             try? await Task.sleep(nanoseconds: Self.verificationPollIntervalNs)
@@ -773,4 +1063,84 @@ private struct AdaptiveInjectionTiming {
         activationTimeoutMs: 140,
         restoreDelayMs: 90
     )
+}
+
+/// Thread-safe one-shot signal bridging an AXObserver callback to async/await
+/// with a bounded fallback timeout so paste confirmation wakes immediately when
+/// the target app mutates its field.
+private final class PasteChangeSignal: @unchecked Sendable {
+    private struct State {
+        var pending = false
+        var nextWaitID: UInt64 = 0
+        var waiterID: UInt64 = 0
+        var waiter: CheckedContinuation<Void, Never>?
+        var timerTask: Task<Void, Never>?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    func signal() {
+        let (waiter, timer): (CheckedContinuation<Void, Never>?, Task<Void, Never>?) = state.withLock { s in
+            if let existing = s.waiter {
+                let t = s.timerTask
+                s.waiter = nil
+                s.timerTask = nil
+                s.pending = false
+                return (existing, t)
+            }
+            s.pending = true
+            return (nil, nil)
+        }
+        timer?.cancel()
+        waiter?.resume()
+    }
+
+    func wait(upToMs timeoutMs: Int) async {
+        guard timeoutMs > 0 else { return }
+        let alreadySignaled = state.withLock { s -> Bool in
+            if s.pending {
+                s.pending = false
+                return true
+            }
+            return false
+        }
+        if alreadySignaled { return }
+
+        await withCheckedContinuation { continuation in
+            let installedID: UInt64? = state.withLock { s in
+                if s.pending {
+                    s.pending = false
+                    return nil
+                }
+                s.nextWaitID &+= 1
+                let id = s.nextWaitID
+                s.waiterID = id
+                s.waiter = continuation
+                return id
+            }
+            guard let waitID = installedID else {
+                continuation.resume()
+                return
+            }
+            let timer = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutMs) * 1_000_000)
+                guard !Task.isCancelled, let self else { return }
+                let timedOutWaiter: CheckedContinuation<Void, Never>? = self.state.withLock { s in
+                    guard s.waiterID == waitID, let existing = s.waiter else { return nil }
+                    s.waiter = nil
+                    s.timerTask = nil
+                    return existing
+                }
+                timedOutWaiter?.resume()
+            }
+            let shouldCancel = state.withLock { s -> Bool in
+                guard s.waiterID == waitID, s.waiter != nil else { return true }
+                s.timerTask = timer
+                return false
+            }
+            if shouldCancel {
+                timer.cancel()
+            }
+        }
+    }
 }

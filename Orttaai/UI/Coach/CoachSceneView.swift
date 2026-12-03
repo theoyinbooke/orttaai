@@ -153,7 +153,12 @@ struct CoachSceneView: View {
                     .foregroundStyle(CoachStyle.ink)
             }
             .scaleEffect(session.phase == .thinking ? 1.04 : 1)
-            .animation(.easeInOut(duration: 0.6).repeatForever(autoreverses: true), value: session.phase == .thinking)
+            .animation(
+                session.phase == .thinking
+                    ? .easeInOut(duration: 0.6).repeatForever(autoreverses: true)
+                    : .default,
+                value: session.phase == .thinking
+            )
             VStack(spacing: 2) {
                 Text(session.scene.partnerName)
                     .font(.system(size: 22, weight: .semibold))
@@ -233,18 +238,31 @@ struct CoachSceneView: View {
                                 .font(CoachStyle.label)
                                 .foregroundStyle(CoachStyle.ink3)
                         }
+                    } else if session.phase == .starting {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Warming up \(session.scene.partnerName)…")
+                                .font(CoachStyle.label)
+                                .foregroundStyle(CoachStyle.ink3)
+                        }
                     }
+                    Color.clear.frame(height: 1).id("bottom")
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.bottom, 16)
             }
             .onChange(of: session.turns.count) { _, _ in
-                if let last = session.turns.last {
-                    withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) }
+            }
+            .onChange(of: session.liveReply) { _, newValue in
+                if let newValue, !newValue.isEmpty {
+                    proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }
-            .onChange(of: session.liveReply == nil) { _, streaming in
-                if !streaming { proxy.scrollTo("live", anchor: .bottom) }
+            .onChange(of: session.phase) { _, phase in
+                if phase == .thinking {
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
             }
         }
     }
@@ -315,23 +333,20 @@ struct CoachSceneView: View {
         let recording: Bool = { if case .recording = session.phase { return true } else { return false } }()
         let ready = session.phase == .talking
         if session.replyMode == .text {
-            HStack(spacing: 12) {
-                TextField("Reply to \(session.scene.partnerName)", text: $session.typed)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 18))
-                    .foregroundStyle(CoachStyle.ink)
-                    .onSubmit { Task { await session.sendTyped() } }
-                    .disabled(!ready)
-                Button("Send") { Task { await session.sendTyped() } }
-                    .buttonStyle(CoachPrimaryButtonStyle())
-                    .disabled(!ready || session.typed.trimmingCharacters(in: .whitespaces).isEmpty)
-                endButton
-            }
-            .padding(.leading, 22)
-            .padding(.trailing, 10)
-            .frame(height: 68)
-            .background(Capsule().fill(Color.orttaai(light: "FFFFFF", dark: "1D1C1F")))
-            .overlay(Capsule().stroke(CoachStyle.wash(0.08), lineWidth: 1))
+            SceneComposerView(
+                partnerName: session.scene.partnerName,
+                initialText: session.typed,
+                ready: ready,
+                canEnd: session.canEnd,
+                onSaveDraft: { session.typed = $0 },
+                onSend: { text in
+                    session.typed = ""
+                    Task { await session.sendTyped(text) }
+                },
+                onEnd: {
+                    Task { await session.end() }
+                }
+            )
         } else {
             HStack(spacing: 16) {
                 Button {
@@ -343,15 +358,21 @@ struct CoachSceneView: View {
                         session.startRecording()
                     }
                 } label: {
-                    Image(systemName: recording ? "stop.fill" : "mic.fill")
-                        .font(.system(size: 22, weight: .semibold))
-                        .foregroundStyle(Color.orttaai(light: "FFFFFF", dark: "1B1917"))
-                        .frame(width: 60, height: 60)
-                        .background(Circle().fill(Color.Orttaai.accent))
-                        .overlay(Circle().stroke(Color.Orttaai.accent.opacity(0.4), lineWidth: 6 + CGFloat(session.level) * 10))
+                    ZStack {
+                        Circle()
+                            .stroke(Color.Orttaai.accent.opacity(0.35), lineWidth: 5)
+                            .frame(width: 66, height: 66)
+                            .scaleEffect(1 + CGFloat(session.level) * 0.22)
+                            .animation(.easeOut(duration: 0.05), value: session.level)
+                        Circle().fill(Color.Orttaai.accent).frame(width: 60, height: 60)
+                        Image(systemName: recording ? "stop.fill" : "mic.fill")
+                            .font(.system(size: 22, weight: .semibold))
+                            .foregroundStyle(Color.orttaai(light: "FFFFFF", dark: "1B1917"))
+                    }
+                    .frame(width: 68, height: 68)
                 }
                 .buttonStyle(.plain)
-                .disabled(!(ready || recording))
+                .disabled(!(ready || recording || session.partnerSpeaking))
                 .keyboardShortcut(.space, modifiers: [])
                 .accessibilityLabel(session.partnerSpeaking ? "Cut in" : recording ? "Finish your turn" : "Talk")
                 Text(status(recording: recording, ready: ready))
@@ -367,6 +388,11 @@ struct CoachSceneView: View {
                 }
                 .toggleStyle(.switch)
                 .controlSize(.small)
+                .onChange(of: session.handsFree) { _, enabled in
+                    if enabled, session.phase == .talking, !session.partnerSpeaking {
+                        session.startRecording()
+                    }
+                }
                 .help("Your turn starts when \(session.scene.partnerName) stops, and ends when you pause.")
                 endButton
             }
@@ -379,6 +405,7 @@ struct CoachSceneView: View {
 
     private func status(recording: Bool, ready: Bool) -> String {
         let name = session.scene.partnerName
+        if session.phase == .starting { return "Warming up \(name)…" }
         if recording, session.partnerSpeaking { return "\(name) is speaking. Just talk to cut in." }
         if recording {
             return session.handsFree ? "Listening. Pause when you're done." : "Listening. Press again when you're done."
@@ -393,5 +420,81 @@ struct CoachSceneView: View {
         Button("End scene") { Task { await session.end() } }
             .buttonStyle(CoachSecondaryButtonStyle())
             .disabled(!session.canEnd)
+    }
+}
+
+/// Self-contained typed scene composer so per-keystroke edits never re-render
+/// `CoachSceneView` and keyboard focus automatically returns after every turn.
+private struct SceneComposerView: View {
+    let partnerName: String
+    let ready: Bool
+    let canEnd: Bool
+    let onSaveDraft: (String) -> Void
+    let onSend: (String) -> Void
+    let onEnd: () -> Void
+
+    @State private var draft: String
+    @FocusState private var isFocused: Bool
+
+    init(
+        partnerName: String,
+        initialText: String,
+        ready: Bool,
+        canEnd: Bool,
+        onSaveDraft: @escaping (String) -> Void,
+        onSend: @escaping (String) -> Void,
+        onEnd: @escaping () -> Void
+    ) {
+        self.partnerName = partnerName
+        self.ready = ready
+        self.canEnd = canEnd
+        self.onSaveDraft = onSaveDraft
+        self.onSend = onSend
+        self.onEnd = onEnd
+        _draft = State(initialValue: initialText)
+    }
+
+    private var canSend: Bool {
+        ready && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            TextField("Reply to \(partnerName)", text: $draft, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(.system(size: 18))
+                .foregroundStyle(CoachStyle.ink)
+                .lineLimit(1...4)
+                .focused($isFocused)
+                .onSubmit { submit() }
+            Button("Send") { submit() }
+                .buttonStyle(CoachPrimaryButtonStyle())
+                .disabled(!canSend)
+            Button("End scene") { onEnd() }
+                .buttonStyle(CoachSecondaryButtonStyle())
+                .disabled(!canEnd)
+        }
+        .padding(.leading, 22)
+        .padding(.trailing, 10)
+        .padding(.vertical, 12)
+        .frame(minHeight: 68)
+        .background(RoundedRectangle(cornerRadius: 34, style: .continuous).fill(Color.orttaai(light: "FFFFFF", dark: "1D1C1F")))
+        .overlay(RoundedRectangle(cornerRadius: 34, style: .continuous).stroke(CoachStyle.wash(0.08), lineWidth: 1))
+        .onAppear {
+            if ready { isFocused = true }
+        }
+        .onDisappear {
+            onSaveDraft(draft)
+        }
+        .onChange(of: ready) { _, isReady in
+            if isReady { isFocused = true }
+        }
+    }
+
+    private func submit() {
+        guard canSend else { return }
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        draft = ""
+        onSend(text)
     }
 }

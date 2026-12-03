@@ -293,6 +293,24 @@ final class EditLearningWatcherTests: XCTestCase {
         XCTAssertEqual(reader.readCount, 0)
         XCTAssertTrue(saved.drafts.isEmpty)
     }
+
+    func testConfirmedBaselineSkipsRedundantInitialReadAndLearnsFromSubsequentEdit() {
+        let reader = ScriptedFieldReader([field(fixed)])
+        let saved = SavedDrafts()
+        let watcher = EditLearningWatcher(
+            reader: reader,
+            settings: settings,
+            save: { saved.drafts += $0; return $0.count },
+            sleep: { _ in try? await Task.sleep(for: .seconds(3600)) }
+        )
+
+        watcher.watch(insertedText: inserted, targetApp: .current, confirmedBaseline: field(inserted))
+        XCTAssertEqual(reader.readCount, 0, "Confirmed post-paste baseline must avoid a redundant initial AX read")
+
+        watcher.finishCurrentWatch()
+        XCTAssertEqual(reader.readCount, 1, "Only the final check reads the field")
+        XCTAssertEqual(saved.drafts.map(\.candidateTarget), ["Folasade"])
+    }
 }
 
 /// Returns the scripted reads in order, then repeats the last one.

@@ -330,6 +330,175 @@ actor LMStudioClient: LocalLLMServing {
         return content
     }
 
+    /// Streams `/v1/chat/completions` over Server-Sent Events (`stream: true`).
+    /// Yields accumulated content (and reasoning, when emitted by thinking
+    /// models) so Coach scenes stream text and sentence-by-sentence TTS on
+    /// LM Studio, llama-server, and mlx_lm.server just like Ollama.
+    func chatStream(
+        baseURLString: String,
+        model: String,
+        messages: [OllamaChatMessage],
+        timeoutMs: Int?,
+        think: Bool?,
+        temperature: Double,
+        numPredict: Int,
+        numContext: Int?,
+        keepAlive: String,
+        onDelta: @escaping @Sendable (String) -> Void,
+        onThinking: @escaping @Sendable (String) -> Void
+    ) async throws -> String {
+        _ = think
+        _ = numContext
+
+        let normalizedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedMessages = messages
+            .map { OllamaChatMessage(role: $0.role, content: $0.content.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            .filter { !$0.content.isEmpty }
+
+        guard !normalizedModel.isEmpty else {
+            throw OllamaClientError.requestFailed(message: "Missing LM Studio model name.")
+        }
+        guard !normalizedMessages.isEmpty else {
+            throw OllamaClientError.requestFailed(message: "Missing chat messages for LM Studio.")
+        }
+
+        try await ensureModelAvailable(normalizedModel, baseURLString: baseURLString)
+
+        let url = try endpointURL(baseURLString: baseURLString, path: "/v1/chat/completions")
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = timeoutMs.map { max(0.08, Double($0) / 1_000.0) } ?? 24 * 60 * 60
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+
+        var payload: [String: Any] = [
+            "model": normalizedModel,
+            "messages": normalizedMessages.map { ["role": $0.role.rawValue, "content": $0.content] },
+            "stream": true,
+            "temperature": temperature,
+            "max_tokens": max(1, min(16_000, numPredict)),
+        ]
+        if let ttl = Self.ttlSeconds(fromKeepAlive: keepAlive) {
+            payload["ttl"] = ttl
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [])
+
+        let (bytes, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw OllamaClientError.invalidResponse
+        }
+        if !(200...299).contains(http.statusCode) {
+            var body = Data()
+            for try await byte in bytes {
+                body.append(byte)
+            }
+            try validateHTTPResponse(response, data: body)
+        }
+
+        // Track `<think>...</think>` blocks incrementally so reasoning models
+        // that emit chain-of-thought inside `delta.content` never leak it into
+        // streamed subtitles or TTS audio.
+        var rawContent = ""
+        var visibleContent = ""
+        var thinking = ""
+        var inThinkBlock = false
+        var pendingTag = ""
+
+        func processDelta(_ piece: String) {
+            pendingTag += piece
+            while !pendingTag.isEmpty {
+                if inThinkBlock {
+                    if let closeRange = pendingTag.range(of: "</think>", options: .caseInsensitive) {
+                        let chunk = String(pendingTag[..<closeRange.lowerBound])
+                        if !chunk.isEmpty {
+                            thinking += chunk
+                            onThinking(thinking)
+                        }
+                        pendingTag.removeSubrange(..<closeRange.upperBound)
+                        inThinkBlock = false
+                    } else if let open = pendingTag.lastIndex(of: "<"),
+                              "</think>".hasPrefix(pendingTag[open...].lowercased()) {
+                        let chunk = String(pendingTag[..<open])
+                        if !chunk.isEmpty {
+                            thinking += chunk
+                            onThinking(thinking)
+                        }
+                        pendingTag = String(pendingTag[open...])
+                        break
+                    } else {
+                        thinking += pendingTag
+                        onThinking(thinking)
+                        pendingTag = ""
+                    }
+                } else {
+                    if let openRange = pendingTag.range(of: "<think>", options: .caseInsensitive) {
+                        let chunk = String(pendingTag[..<openRange.lowerBound])
+                        if !chunk.isEmpty {
+                            visibleContent += chunk
+                            onDelta(visibleContent)
+                        }
+                        pendingTag.removeSubrange(..<openRange.upperBound)
+                        inThinkBlock = true
+                    } else if let open = pendingTag.lastIndex(of: "<"),
+                              "<think>".hasPrefix(pendingTag[open...].lowercased()) {
+                        let chunk = String(pendingTag[..<open])
+                        if !chunk.isEmpty {
+                            visibleContent += chunk
+                            onDelta(visibleContent)
+                        }
+                        pendingTag = String(pendingTag[open...])
+                        break
+                    } else {
+                        visibleContent += pendingTag
+                        onDelta(visibleContent)
+                        pendingTag = ""
+                    }
+                }
+            }
+        }
+
+        for try await rawLine in bytes.lines {
+            try Task.checkCancellation()
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.hasPrefix("data:") else { continue }
+            let jsonText = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            if jsonText == "[DONE]" { break }
+            guard let data = jsonText.data(using: .utf8),
+                  let json = try? parseJSONObject(data) else { continue }
+            if let errorObj = json["error"] as? [String: Any],
+               let msg = errorObj["message"] as? String, !msg.isEmpty {
+                throw OllamaClientError.requestFailed(message: msg)
+            }
+            if let errorMessage = json["error"] as? String, !errorMessage.isEmpty {
+                throw OllamaClientError.requestFailed(message: errorMessage)
+            }
+            guard let choices = json["choices"] as? [[String: Any]],
+                  let delta = choices.first?["delta"] as? [String: Any] else { continue }
+            if let piece = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String),
+               !piece.isEmpty {
+                thinking += piece
+                onThinking(thinking)
+            }
+            if let piece = delta["content"] as? String, !piece.isEmpty {
+                rawContent += piece
+                processDelta(piece)
+            }
+        }
+        // Flush any partial `<` literal that wasn't a `<think>` tag.
+        if !pendingTag.isEmpty, !inThinkBlock {
+            visibleContent += pendingTag
+            onDelta(visibleContent)
+        }
+
+        let reply = Self.strippingThinkTags(rawContent.isEmpty ? visibleContent : rawContent)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !reply.isEmpty else {
+            let thinkingMessage = thinking.isEmpty ? "" : " Reasoning content was present, but no final response was returned."
+            throw OllamaClientError.requestFailed(message: "LM Studio returned an empty streamed response.\(thinkingMessage)")
+        }
+        return reply
+    }
+
     // MARK: - Embeddings
 
     func embed(

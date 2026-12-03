@@ -109,7 +109,11 @@ public actor S1MiniPolisher {
     @discardableResult
     public func load() throws -> TimeInterval {
         if runner != nil { return 0 }
-        let loaded = try LlamaRunner(path: modelPath, useGPU: useGPU)
+        let loaded = try LlamaRunner(
+            path: modelPath,
+            contextLength: useGPU ? 2_048 : 1_024,
+            useGPU: useGPU
+        )
         runner = loaded
         return loaded.loadSeconds
     }

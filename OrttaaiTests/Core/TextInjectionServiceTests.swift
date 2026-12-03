@@ -362,9 +362,13 @@ final class TextInjectionServiceTests: XCTestCase {
             unverifiedPastePolicy: { _ in .guardedRestoreAfterUnverifiedSuccess }
         )
 
+        let started = ContinuousClock.now
         let result = await durableService.inject(text: "Hello Codex")
+        let elapsed = started.duration(to: .now)
 
         XCTAssertEqual(result, .success(method: .unverifiedPaste))
+        XCTAssertLessThan(elapsed, .milliseconds(100), "Inconclusive Codex paste must return promptly while clipboard restore finishes in background")
+        await durableService.flushPendingClipboardRestore()
         XCTAssertEqual(keyPoster.pasteChordCount, 1)
         XCTAssertEqual(clipboard.restoreCount, 1)
         XCTAssertEqual(clipboard.setStrings, ["Hello Codex"])
@@ -387,6 +391,7 @@ final class TextInjectionServiceTests: XCTestCase {
         )
 
         let result = await durableService.inject(text: "Hello Codex")
+        await durableService.flushPendingClipboardRestore()
 
         XCTAssertEqual(result, .success(method: .unverifiedPaste))
         XCTAssertEqual(keyPoster.pasteChordCount, 1)
@@ -513,11 +518,15 @@ final class TextInjectionServiceTests: XCTestCase {
 
     func testInjectInconclusiveVerificationCountsAsSuccessWithoutFallbacks() async {
         // Element hides its text from AX (terminals, canvas editors):
-        // behave exactly like today's unverified paste.
+        // behave exactly like today's unverified paste, returning immediately
+        // while the prior clipboard restores cleanly after the delivery window.
         inspector.detailsResult = normalDetails()
         inspector.fieldExposesNoText = true
 
+        let started = ContinuousClock.now
         let result = await service.inject(text: "Hello world")
+        XCTAssertLessThan(started.duration(to: .now), .milliseconds(60), "Inconclusive paste should not block on clipboard restore sleep")
+        await service.flushPendingClipboardRestore()
 
         XCTAssertEqual(result, .success(method: .paste))
         XCTAssertEqual(keyPoster.pasteChordCount, 1)
@@ -535,6 +544,7 @@ final class TextInjectionServiceTests: XCTestCase {
         inspector.simulatedFieldValue = ""
 
         let result = await service.inject(text: "Hello world")
+        await service.flushPendingClipboardRestore()
 
         XCTAssertEqual(result, .success(method: .paste))
         XCTAssertEqual(keyPoster.pasteChordCount, 1, "Terminal-style elements must not double-paste")
@@ -553,6 +563,7 @@ final class TextInjectionServiceTests: XCTestCase {
         inspector.snapshotErrors = true
 
         let result = await service.inject(text: "Hello world")
+        await service.flushPendingClipboardRestore()
 
         XCTAssertEqual(result, .success(method: .paste))
         XCTAssertEqual(keyPoster.pasteChordCount, 1, "A hung target must not trigger a retry paste")
@@ -572,6 +583,7 @@ final class TextInjectionServiceTests: XCTestCase {
         }
 
         let result = await service.inject(text: "Hello world")
+        await service.flushPendingClipboardRestore()
 
         XCTAssertEqual(result, .success(method: .paste))
         XCTAssertEqual(keyPoster.pasteChordCount, 1)
@@ -821,6 +833,311 @@ final class TextInjectionServiceTests: XCTestCase {
         XCTAssertEqual(result, .blockedSecureField)
         XCTAssertEqual(keyPoster.pasteChordCount, 0)
         XCTAssertEqual(clipboard.stringToReturn, "Previous clipboard", "The clipboard is put back")
+    }
+
+    // MARK: Event-driven AXObserver & single-session optimization
+
+    func testEventDrivenSessionConfirmsImmediatelyAndPopulatesConfirmedFieldRead() async {
+        final class MockObservation: CancellableObservation {
+            var invalidated = false
+            func invalidate() { invalidated = true }
+        }
+        final class MockSession: FocusedElementSession {
+            let details: AXInspection<FocusedElementDetails> = normalDetails()
+            let elementID: Int? = 42
+            var value: String = "before: "
+            var range: FocusedTextRange = FocusedTextRange(location: 8, length: 0)
+            var readCount = 0
+            var observation: MockObservation?
+            var onChangeCallback: (() -> Void)?
+
+            func readTextSnapshot() -> AXInspection<FocusedTextSnapshot> {
+                readCount += 1
+                return .value(FocusedTextSnapshot(value: value, selectedText: nil, selectedRange: range))
+            }
+
+            func observeChanges(_ onChange: @escaping () -> Void) -> (any CancellableObservation)? {
+                let token = MockObservation()
+                observation = token
+                onChangeCallback = onChange
+                return token
+            }
+
+            func insertText(_ text: String) -> Bool { false }
+        }
+        final class SessionInspector: AccessibilityInspecting {
+            let session = MockSession()
+            var detailsCallCount = 0
+            var snapshotCallCount = 0
+            func beginFocusedElementSession(processIdentifier: pid_t?) -> FocusedElementSessionStart { .session(session) }
+            func focusedElementDetails(processIdentifier: pid_t?) -> AXInspection<FocusedElementDetails> {
+                detailsCallCount += 1
+                return session.details
+            }
+            func focusedElementTextSnapshot(processIdentifier: pid_t?) -> AXInspection<FocusedTextSnapshot> {
+                snapshotCallCount += 1
+                return session.readTextSnapshot()
+            }
+            func insertTextAtFocus(_ text: String, processIdentifier: pid_t?) -> Bool { false }
+        }
+
+        let sessionInspector = SessionInspector()
+        let sessionService = TextInjectionService(
+            clipboard: clipboard,
+            inspector: sessionInspector,
+            keyPoster: keyPoster,
+            unverifiedPastePolicy: { _ in .assumeDeliveredAndRestoreClipboard }
+        )
+        keyPoster.onPasteChord = { _ in
+            sessionInspector.session.value = "before: Instant paste"
+            sessionInspector.session.range = FocusedTextRange(location: 21, length: 0)
+            sessionInspector.session.onChangeCallback?()
+        }
+
+        let started = ContinuousClock.now
+        let result = await sessionService.inject(text: "Instant paste")
+
+        XCTAssertEqual(result, .success(method: .paste))
+        XCTAssertLessThan(started.duration(to: .now), .milliseconds(25), "AXObserver signal must confirm without waiting on a polling interval")
+        XCTAssertEqual(sessionInspector.detailsCallCount, 0, "Session must avoid redundant focusedElementDetails lookups")
+        XCTAssertEqual(sessionInspector.snapshotCallCount, 0, "Session must read snapshots directly on the cached element")
+        XCTAssertEqual(sessionInspector.session.readCount, 2, "Baseline + single immediate confirmation read")
+        XCTAssertTrue(sessionInspector.session.observation?.invalidated == true, "Observer must be invalidated immediately on completion")
+        XCTAssertEqual(sessionService.lastInjectionTelemetry?.confirmedFieldRead?.elementID, 42)
+        XCTAssertEqual(sessionService.lastInjectionTelemetry?.confirmedFieldRead?.text, "before: Instant paste")
+        XCTAssertEqual(sessionService.lastInjectionTelemetry?.confirmedFieldRead?.caretUTF16, 21)
+    }
+
+    func testBackToBackPrepareSnapshotWaitsForDeferredRestoreBeforePrefetching() async {
+        final class TrackingClipboard: ClipboardManaging {
+            var changeCount = 0
+            var events: [String] = []
+            var stringToReturn: String?
+            func prepareSnapshot() { events.append("prepare") }
+            func save(giveUpAfterMs: Int) async -> [ClipboardManager.SavedItem]? {
+                events.append("save")
+                return [ClipboardManager.SavedItem(types: [.string], dataByType: [.string: Data("orig".utf8)])]
+            }
+            func restore(_ savedItems: [ClipboardManager.SavedItem]) {
+                events.append("restore")
+                stringToReturn = "orig"
+                changeCount += 1
+            }
+            func setString(_ string: String) {
+                events.append("set:\(string)")
+                stringToReturn = string
+                changeCount += 1
+            }
+            func getString() -> String? { stringToReturn }
+        }
+
+        let trackingClipboard = TrackingClipboard()
+        inspector.detailsResult = normalDetails()
+        inspector.fieldExposesNoText = true
+        let fastService = TextInjectionService(
+            clipboard: trackingClipboard,
+            inspector: inspector,
+            keyPoster: keyPoster,
+            unverifiedPastePolicy: { _ in .assumeDeliveredAndRestoreClipboard }
+        )
+
+        let first = await fastService.inject(text: "First")
+        XCTAssertEqual(first, .success(method: .paste))
+        // User immediately starts a second recording while deferred restore is pending.
+        fastService.prepareClipboardSnapshot()
+        // Wait for the deferred restore window + chained prepareSnapshot to finish.
+        try? await Task.sleep(for: .milliseconds(160))
+
+        let restoreIndex = trackingClipboard.events.firstIndex(of: "restore")
+        let prepareIndex = trackingClipboard.events.firstIndex(of: "prepare")
+        XCTAssertNotNil(restoreIndex)
+        XCTAssertNotNil(prepareIndex)
+        if let r = restoreIndex, let p = prepareIndex {
+            XCTAssertLessThan(r, p, "Next dictation's prepareSnapshot must run AFTER the previous deferred restore completes")
+        }
+    }
+
+    func testEmptyTextFieldWaitsForDelayedPasteConfirmationAndPopulatesBaseline() async {
+        final class MockObservation: CancellableObservation {
+            var invalidated = false
+            func invalidate() { invalidated = true }
+        }
+        final class EmptyFieldSession: FocusedElementSession {
+            let details: AXInspection<FocusedElementDetails> = normalDetails()
+            let elementID: Int? = 99
+            var value: String = ""
+            var onChangeCallback: (() -> Void)?
+            func readTextSnapshot() -> AXInspection<FocusedTextSnapshot> {
+                .value(FocusedTextSnapshot(value: value, selectedText: nil, selectedRange: FocusedTextRange(location: value.utf16.count, length: 0)))
+            }
+            func observeChanges(_ onChange: @escaping () -> Void) -> (any CancellableObservation)? {
+                onChangeCallback = onChange
+                return MockObservation()
+            }
+            func insertText(_ text: String) -> Bool { false }
+        }
+        final class EmptyFieldInspector: AccessibilityInspecting {
+            let session = EmptyFieldSession()
+            func beginFocusedElementSession(processIdentifier: pid_t?) -> FocusedElementSessionStart { .session(session) }
+            func focusedElementDetails(processIdentifier: pid_t?) -> AXInspection<FocusedElementDetails> { session.details }
+            func focusedElementTextSnapshot(processIdentifier: pid_t?) -> AXInspection<FocusedTextSnapshot> { session.readTextSnapshot() }
+            func insertTextAtFocus(_ text: String, processIdentifier: pid_t?) -> Bool { false }
+        }
+
+        let emptyInspector = EmptyFieldInspector()
+        let codexService = TextInjectionService(
+            clipboard: clipboard,
+            inspector: emptyInspector,
+            keyPoster: keyPoster,
+            unverifiedPastePolicy: { _ in .guardedRestoreAfterUnverifiedSuccess }
+        )
+        keyPoster.onPasteChord = { _ in
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(18))
+                emptyInspector.session.value = "Delayed empty box paste"
+                emptyInspector.session.onChangeCallback?()
+            }
+        }
+
+        let result = await codexService.inject(text: "Delayed empty box paste")
+
+        XCTAssertEqual(result, .success(method: .paste), "Empty box paste landing at 18 ms must confirm as .paste, not prematurely bail as .unverifiedPaste")
+        XCTAssertEqual(codexService.lastInjectionTelemetry?.confirmedFieldRead?.elementID, 99)
+        XCTAssertEqual(codexService.lastInjectionTelemetry?.confirmedFieldRead?.text, "Delayed empty box paste")
+    }
+
+    func testDelayedPasteDoesNotSpinBusyPollLoopWhenAXReadIsFast() async {
+        final class MockObservation: CancellableObservation {
+            func invalidate() {}
+        }
+        final class FastReadSession: FocusedElementSession {
+            let details: AXInspection<FocusedElementDetails> = normalDetails()
+            let elementID: Int? = 7
+            var value: String = "before: "
+            var readCount = 0
+            var onChangeCallback: (() -> Void)?
+            func readTextSnapshot() -> AXInspection<FocusedTextSnapshot> {
+                readCount += 1
+                return .value(FocusedTextSnapshot(value: value, selectedText: nil))
+            }
+            func observeChanges(_ onChange: @escaping () -> Void) -> (any CancellableObservation)? {
+                onChangeCallback = onChange
+                return MockObservation()
+            }
+            func insertText(_ text: String) -> Bool { false }
+        }
+        final class FastReadInspector: AccessibilityInspecting {
+            let session = FastReadSession()
+            func beginFocusedElementSession(processIdentifier: pid_t?) -> FocusedElementSessionStart { .session(session) }
+            func focusedElementDetails(processIdentifier: pid_t?) -> AXInspection<FocusedElementDetails> { session.details }
+            func focusedElementTextSnapshot(processIdentifier: pid_t?) -> AXInspection<FocusedTextSnapshot> { session.readTextSnapshot() }
+            func insertTextAtFocus(_ text: String, processIdentifier: pid_t?) -> Bool { false }
+        }
+
+        let fastInspector = FastReadInspector()
+        let sessionService = TextInjectionService(
+            clipboard: clipboard,
+            inspector: fastInspector,
+            keyPoster: keyPoster,
+            unverifiedPastePolicy: { _ in .assumeDeliveredAndRestoreClipboard }
+        )
+        keyPoster.onPasteChord = { _ in
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(25))
+                fastInspector.session.value = "before: Delayed"
+                fastInspector.session.onChangeCallback?()
+            }
+        }
+
+        let result = await sessionService.inject(text: "Delayed")
+
+        XCTAssertEqual(result, .success(method: .paste))
+        // 1 baseline + ~4-5 5ms poll checks + 1 AXObserver-triggered confirmation (NOT 12+ from a 2ms busy-spin)
+        XCTAssertLessThanOrEqual(fastInspector.session.readCount, 9, "awaitPasteDelivery must wait on changeSignal/5ms interval, not spin 2ms sleeps")
+    }
+
+    func testUnavailableSessionDoesNotRetryFocusedElementDetails() async {
+        final class UnavailableSessionInspector: AccessibilityInspecting {
+            var sessionCalls = 0
+            var detailsCalls = 0
+            func beginFocusedElementSession(processIdentifier: pid_t?) -> FocusedElementSessionStart {
+                sessionCalls += 1
+                return .unavailable
+            }
+            func focusedElementDetails(processIdentifier: pid_t?) -> AXInspection<FocusedElementDetails> {
+                detailsCalls += 1
+                return .axError
+            }
+            func focusedElementTextSnapshot(processIdentifier: pid_t?) -> AXInspection<FocusedTextSnapshot> {
+                .axError
+            }
+            func insertTextAtFocus(_ text: String, processIdentifier: pid_t?) -> Bool { false }
+        }
+
+        let unavailableInspector = UnavailableSessionInspector()
+        let sessionService = TextInjectionService(
+            clipboard: clipboard,
+            inspector: unavailableInspector,
+            keyPoster: keyPoster,
+            unverifiedPastePolicy: { _ in .assumeDeliveredAndRestoreClipboard }
+        )
+
+        let result = await sessionService.inject(text: "No double timeout")
+        await sessionService.flushPendingClipboardRestore()
+
+        XCTAssertEqual(result, .success(method: .paste))
+        XCTAssertEqual(unavailableInspector.sessionCalls, 1)
+        XCTAssertEqual(unavailableInspector.detailsCalls, 0, "Unavailable session must not fall back to focusedElementDetails and double the 3s timeout")
+    }
+
+    func testActivationFromBackgroundRefreshesFocusSession() async {
+        final class RefreshSession: FocusedElementSession {
+            let details: AXInspection<FocusedElementDetails> = normalDetails()
+            let elementID: Int?
+            var value: String = "old"
+            init(id: Int) { self.elementID = id }
+            func readTextSnapshot() -> AXInspection<FocusedTextSnapshot> {
+                .value(FocusedTextSnapshot(value: value, selectedText: nil))
+            }
+            func observeChanges(_ onChange: @escaping () -> Void) -> (any CancellableObservation)? { nil }
+            func insertText(_ text: String) -> Bool { false }
+        }
+        final class RefreshInspector: AccessibilityInspecting {
+            var sessions: [RefreshSession] = []
+            func beginFocusedElementSession(processIdentifier: pid_t?) -> FocusedElementSessionStart {
+                let s = RefreshSession(id: sessions.count + 1)
+                sessions.append(s)
+                return .session(s)
+            }
+            func focusedElementDetails(processIdentifier: pid_t?) -> AXInspection<FocusedElementDetails> { normalDetails() }
+            func focusedElementTextSnapshot(processIdentifier: pid_t?) -> AXInspection<FocusedTextSnapshot> { .axError }
+            func insertTextAtFocus(_ text: String, processIdentifier: pid_t?) -> Bool { false }
+        }
+
+        let refreshInspector = RefreshInspector()
+        var front = false
+        let app = NSWorkspace.shared.runningApplications.first {
+            $0.bundleIdentifier != Bundle.main.bundleIdentifier && $0.activationPolicy == .regular
+        } ?? NSRunningApplication.current
+        let activationService = TextInjectionService(
+            clipboard: clipboard,
+            inspector: refreshInspector,
+            keyPoster: keyPoster,
+            unverifiedPastePolicy: { _ in .assumeDeliveredAndRestoreClipboard },
+            isInFront: { _ in front },
+            requestFront: { _ in front = true }
+        )
+        keyPoster.onPasteChord = { _ in
+            refreshInspector.sessions.last?.value = "oldFresh paste"
+        }
+
+        // Only runs the activation branch when targetApp != Bundle.main
+        if app.bundleIdentifier != Bundle.main.bundleIdentifier {
+            let result = await activationService.inject(text: "Fresh paste", targetApp: app)
+            XCTAssertEqual(result, .success(method: .paste))
+            XCTAssertEqual(refreshInspector.sessions.count, 2, "Must re-acquire focus session after bringing a background app to front")
+            XCTAssertEqual(activationService.lastInjectionTelemetry?.confirmedFieldRead?.elementID, 2)
+        }
     }
 }
 

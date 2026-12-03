@@ -55,6 +55,14 @@ final class CoachCenter: ObservableObject {
     private var isEvaluating = false
     private var needsAnotherPass = false
     private var debounce: Task<Void, Never>?
+    private var backgroundJudgeTask: Task<Void, Never>?
+    private var monthReportCache: [String: CoachMonthReport] = [:]
+    private var monthCacheGeneration: UInt64 = 0
+
+    private func invalidateMonthCache() {
+        monthCacheGeneration &+= 1
+        monthReportCache.removeAll()
+    }
 
     init() {}
 
@@ -85,22 +93,32 @@ final class CoachCenter: ObservableObject {
 
     func startHabit(_ target: CoachHabitTarget, mode: CoachMode?) {
         guard let database else { return }
-        do {
-            try database.startCoachHabit(target: target, mode: mode)
-        } catch {
-            Logger.database.error("Coach couldn't start a habit: \(error.localizedDescription)")
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                try database.startCoachHabit(target: target, mode: mode)
+            } catch {
+                Logger.database.error("Coach couldn't start a habit: \(error.localizedDescription)")
+            }
+            await MainActor.run {
+                self?.invalidateMonthCache()
+                self?.scheduleRefresh(after: .zero)
+            }
         }
-        scheduleRefresh(after: .zero)
     }
 
     func endHabit(_ state: CoachHabitState) {
         guard let database, let id = state.habit.id else { return }
-        do {
-            try database.endCoachHabit(id: id)
-        } catch {
-            Logger.database.error("Coach couldn't end a habit: \(error.localizedDescription)")
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                try database.endCoachHabit(id: id)
+            } catch {
+                Logger.database.error("Coach couldn't end a habit: \(error.localizedDescription)")
+            }
+            await MainActor.run {
+                self?.invalidateMonthCache()
+                self?.scheduleRefresh(after: .zero)
+            }
         }
-        scheduleRefresh(after: .zero)
     }
 
     /// Files an app under a way of talking, or switches it off, which also
@@ -108,28 +126,40 @@ final class CoachCenter: ObservableObject {
     func setRule(_ rule: CoachAppRule, for app: CoachAppUsage) {
         let builtIn = CoachAppCatalog.builtInMode(bundleID: app.bundleID, appName: app.appName)
         let stored: CoachAppRule? = rule.rawValue == builtIn.rawValue ? nil : rule
+        invalidateMonthCache()
+        CoachPreferences.setRule(stored, forKey: app.key)
         if rule == .off, let database {
-            do {
-                try database.deleteCoachMetrics(forKeys: [app.key])
-            } catch {
-                Logger.database.error("Coach couldn't forget an app: \(error.localizedDescription)")
+            let key = app.key
+            Task.detached(priority: .userInitiated) { [weak self] in
+                do {
+                    try database.deleteCoachMetrics(forKeys: [key])
+                } catch {
+                    Logger.database.error("Coach couldn't forget an app: \(error.localizedDescription)")
+                }
+                await MainActor.run {
+                    self?.invalidateMonthCache()
+                    self?.scheduleRefresh(after: .zero)
+                }
             }
         }
-        CoachPreferences.setRule(stored, forKey: app.key)
     }
 
     // MARK: Practice
 
     /// Sets up a rep and opens it in the Studio.
     func beginRep(_ skill: CoachSkill, kind: CoachRepKind, spoken: Bool) async {
+        cancelBackgroundJudging()
         let overrides = CoachPreferences.overrides
         var kind = kind
         var source: CoachQuote?
         if kind == .redo {
             if let id = CoachRepPlanner.redoSource(skill: skill, inputs: recentInputs, overrides: overrides),
-               let quote = try? database?.fetchCoachQuotes(ids: [id])[id] {
-                source = quote
-            } else {
+               let database {
+                source = await Task.detached(priority: .userInitiated) {
+                    try? database.fetchCoachQuotes(ids: [id])[id]
+                }.value
+            }
+            if source == nil {
                 kind = .drill
             }
         }
@@ -172,17 +202,19 @@ final class CoachCenter: ObservableObject {
             if case .judged(let q) = $0 { return q } else { return nil }
         }.first ?? .taskFirst
         let overrides = CoachPreferences.overrides
-        let ids = recentInputs.reversed().filter { input in
+        let ids = Array(recentInputs.reversed().filter { input in
             input.measures.words >= 12
                 && CoachAppCatalog.mode(bundleID: input.bundleID, appName: input.appName, overrides: overrides) == mode
-        }.prefix(limit).map(\.id)
-        let texts = ids.compactMap { try? database?.fetchCoachText(id: $0) }
+        }.prefix(limit).map(\.id))
+        let quotes = (try? database?.fetchCoachQuotes(ids: ids)) ?? [:]
+        let texts = ids.compactMap { quotes[$0]?.text }
         return (question, texts)
     }
 
     // MARK: Scenes
 
     func beginScene(_ scene: CoachScene) {
+        cancelBackgroundJudging()
         activeSession?.cancel()
         activeSession = nil
         activeScene?.cancel()
@@ -207,12 +239,19 @@ final class CoachCenter: ObservableObject {
     // MARK: Month report
 
     /// The report for the calendar month holding `date`, worked out off the
-    /// main thread from the stored counts, reps and answers.
+    /// main thread from the stored counts, reps and answers, and cached until
+    /// underlying Coach data changes.
     func monthReport(for date: Date) async -> CoachMonthReport? {
         guard let database else { return nil }
-        let overrides = CoachPreferences.overrides
+        let comps = Calendar.current.dateComponents([.year, .month], from: date)
         let judgeModel = CoachModels.current().judgeModel
-        return try? await Task.detached(priority: .userInitiated) {
+        let cacheKey = "\(comps.year ?? 0)-\(comps.month ?? 0)-\(judgeModel)"
+        if let cached = monthReportCache[cacheKey] {
+            return cached
+        }
+        let generation = monthCacheGeneration
+        let overrides = CoachPreferences.overrides
+        let report = try? await Task.detached(priority: .userInitiated) {
             CoachMonthReportBuilder.build(
                 month: date,
                 inputs: try database.fetchCoachInputs(),
@@ -223,6 +262,10 @@ final class CoachCenter: ObservableObject {
                 quotes: { ids in (try? database.fetchCoachQuotes(ids: ids)) ?? [:] }
             )
         }.value
+        if let report, generation == monthCacheGeneration {
+            monthReportCache[cacheKey] = report
+        }
+        return report
     }
 
     // MARK: Evaluation
@@ -250,54 +293,62 @@ final class CoachCenter: ObservableObject {
         isEvaluating = true
         defer { isEvaluating = false }
 
-        let overrides = CoachPreferences.overrides
-        let offKeys = CoachPreferences.offKeys
-        let judgeModel = CoachModels.current().judgeModel
-        do {
-            let built = try await Task.detached(priority: .utility) {
-                try CoachIndexer.catchUp(database: database, skippingKeys: offKeys)
-                let inputs = try database.fetchCoachInputs()
-                let habits = try database.fetchCoachHabits()
-                let apps = try database.fetchCoachApps()
-                let reps = try database.fetchCoachReps()
-                let scores = try database.fetchCoachJudgementScores(model: judgeModel)
-                let judgements = scores.mapValues { $0.mapValues { $0 == JudgeAnswer.yes.points } }
-                let snapshot = CoachSnapshotBuilder.build(
-                    inputs: inputs,
-                    habits: habits,
-                    apps: apps,
-                    overrides: overrides,
-                    reps: reps,
-                    judgements: judgements,
-                    axisJudgements: scores,
-                    quotes: { ids in (try? database.fetchCoachQuotes(ids: ids)) ?? [:] }
-                )
-                let since = Date().addingTimeInterval(-21 * 86_400)
-                let shapeStart = Date().addingTimeInterval(-Double(CoachShape.days * 2 + 1) * 86_400)
-                let samples: [DatedMeasures] = inputs.compactMap { input in
-                    guard input.createdAt >= shapeStart,
-                          let mode = CoachAppCatalog.mode(bundleID: input.bundleID, appName: input.appName, overrides: overrides) else { return nil }
-                    return DatedMeasures(id: input.id, createdAt: input.createdAt, mode: mode, measures: input.measures)
+        repeat {
+            needsAnotherPass = false
+            guard CoachPreferences.isEnabled else {
+                hasLoaded = true
+                CoachDigest.update(nil)
+                return
+            }
+
+            let overrides = CoachPreferences.overrides
+            let offKeys = CoachPreferences.offKeys
+            let judgeModel = CoachModels.current().judgeModel
+            do {
+                let built = try await Task.detached(priority: .utility) {
+                    try CoachIndexer.catchUp(database: database, skippingKeys: offKeys)
+                    let inputs = try database.fetchCoachInputs()
+                    let habits = try database.fetchCoachHabits()
+                    let apps = try database.fetchCoachApps()
+                    let reps = try database.fetchCoachReps()
+                    let scores = try database.fetchCoachJudgementScores(model: judgeModel)
+                    let judgements = scores.mapValues { $0.mapValues { $0 == JudgeAnswer.yes.points } }
+                    let snapshot = CoachSnapshotBuilder.build(
+                        inputs: inputs,
+                        habits: habits,
+                        apps: apps,
+                        overrides: overrides,
+                        reps: reps,
+                        judgements: judgements,
+                        axisJudgements: scores,
+                        quotes: { ids in (try? database.fetchCoachQuotes(ids: ids)) ?? [:] }
+                    )
+                    let since = Date().addingTimeInterval(-21 * 86_400)
+                    let shapeStart = Date().addingTimeInterval(-Double(CoachShape.days * 2 + 1) * 86_400)
+                    let samples: [DatedMeasures] = inputs.compactMap { input in
+                        guard input.createdAt >= shapeStart,
+                              let mode = CoachAppCatalog.mode(bundleID: input.bundleID, appName: input.appName, overrides: overrides) else { return nil }
+                        return DatedMeasures(id: input.id, createdAt: input.createdAt, mode: mode, measures: input.measures)
+                    }
+                    return (snapshot, inputs.filter { $0.createdAt >= since }, samples)
+                }.value
+                recentInputs = built.1
+                shapeSamples = built.2
+                if built.0 != snapshot {
+                    snapshot = built.0
+                    invalidateMonthCache()
                 }
-                return (snapshot, inputs.filter { $0.createdAt >= since }, samples)
-            }.value
-            recentInputs = built.1
-            shapeSamples = built.2
-            if built.0 != snapshot { snapshot = built.0 }
-            // The phone sees it with the Mac's next summary.
-            CoachDigest.update(CoachDigest.make(from: built.0))
-        } catch {
-            Logger.database.error("Coach evaluation failed: \(error.localizedDescription)")
-        }
-        hasLoaded = true
+                // The phone sees it with the Mac's next summary.
+                CoachDigest.update(CoachDigest.make(from: built.0))
+            } catch {
+                Logger.database.error("Coach evaluation failed: \(error.localizedDescription)")
+            }
+            hasLoaded = true
+        } while needsAnotherPass
+
         // A first judge check takes a while; the snapshot doesn't wait for it.
         Task { [weak self] in await self?.refreshJudgeState() }
         judgeInBackground()
-
-        if needsAnotherPass {
-            needsAnotherPass = false
-            await evaluate()
-        }
     }
 }
 
@@ -353,6 +404,11 @@ extension CoachCenter {
     /// skills (the 20 before each started and every one since), then to fill
     /// the judged axes of the voice shape. At most 10 a pass and 40 a day,
     /// only while the server is up and Coach is idle, each answer cached.
+    func cancelBackgroundJudging() {
+        backgroundJudgeTask?.cancel()
+        backgroundJudgeTask = nil
+    }
+
     func judgeInBackground() {
         guard !isJudging, let database, let snapshot, activeSession == nil, activeScene == nil else { return }
         let judged = snapshot.habits.compactMap { state -> (CoachQuestion, CoachMode?, Date)? in
@@ -364,15 +420,16 @@ extension CoachCenter {
         let overrides = CoachPreferences.overrides
         let inputs = recentInputs
         isJudging = true
-        Task.detached(priority: .background) { [weak self] in
+        backgroundJudgeTask = Task.detached(priority: .background) { [weak self] in
             let setup = CoachModels.current()
             var asked = 0
             defer { Task { @MainActor [weak self] in self?.finishJudgingPass(asked: asked) } }
-            guard CoachModels.judgeTrusted(setup),
+            guard !Task.isCancelled,
+                  CoachModels.judgeTrusted(setup),
                   await CoachModels.installed(setup)?.contains(setup.judgeModel) == true else { return }
             let dayStart = Calendar.current.startOfDay(for: Date())
             let budget = min(10, 40 - ((try? database.countCoachJudgements(since: dayStart)) ?? 40))
-            guard budget > 0 else { return }
+            guard budget > 0, !Task.isCancelled else { return }
             let known = (try? database.fetchCoachJudgementScores(model: setup.judgeModel)) ?? [:]
 
             var queue: [(question: CoachQuestion, id: Int64)] = []
@@ -391,10 +448,11 @@ extension CoachCenter {
 
             var seen: Set<String> = []
             for item in queue where known[item.question]?[item.id] == nil {
-                guard asked < budget else { return }
+                guard !Task.isCancelled, asked < budget else { return }
                 guard seen.insert("\(item.question.rawValue)-\(item.id)").inserted,
                       let text = try? database.fetchCoachText(id: item.id),
                       let verdict = await CoachModels.judge(item.question, text: text, context: nil, setup: setup) else { continue }
+                guard !Task.isCancelled else { return }
                 try? database.saveCoachJudgement(transcriptionId: item.id, question: item.question, model: setup.judgeModel, answer: verdict.answer, confidence: verdict.confidence)
                 asked += 1
             }
@@ -403,7 +461,11 @@ extension CoachCenter {
 
     fileprivate func finishJudgingPass(asked: Int) {
         isJudging = false
-        if asked > 0 { scheduleRefresh() }
+        backgroundJudgeTask = nil
+        if asked > 0 {
+            invalidateMonthCache()
+            scheduleRefresh()
+        }
     }
 }
 

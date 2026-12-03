@@ -15,6 +15,13 @@ protocol ClipboardManaging: AnyObject {
     /// took longer than `giveUpAfterMs` (see `ClipboardManager.saveLimitMs`).
     func save(giveUpAfterMs: Int) async -> [ClipboardManager.SavedItem]?
     func restore(_ savedItems: [ClipboardManager.SavedItem])
+    /// Restores `savedItems` only if `changeCount == expectedChangeCount`,
+    /// running the pasteboard write off `@MainActor` when supported (used for
+    /// large clipboards such as screenshots).
+    func restoreInBackgroundIfUnchanged(
+        _ savedItems: [ClipboardManager.SavedItem],
+        expectedChangeCount: Int
+    ) async -> Bool
     func setString(_ string: String)
     /// Current plain-string contents, nil when the pasteboard holds none.
     func getString() -> String?
@@ -29,6 +36,15 @@ protocol ClipboardManaging: AnyObject {
 extension ClipboardManaging {
     func prepareSnapshot() {}
     func copiedFromEmptySelection() -> Bool { false }
+
+    func restoreInBackgroundIfUnchanged(
+        _ savedItems: [ClipboardManager.SavedItem],
+        expectedChangeCount: Int
+    ) async -> Bool {
+        guard changeCount == expectedChangeCount else { return false }
+        restore(savedItems)
+        return true
+    }
 }
 
 final class ClipboardManager: ClipboardManaging {
@@ -36,6 +52,10 @@ final class ClipboardManager: ClipboardManaging {
     nonisolated struct SavedItem: Sendable {
         let types: [NSPasteboard.PasteboardType]
         let dataByType: [NSPasteboard.PasteboardType: Data]
+
+        var totalByteCount: Int {
+            dataByType.values.reduce(0) { $0 + $1.count }
+        }
     }
 
     /// How long saving the pasteboard before a paste or a copy may take.
@@ -45,14 +65,28 @@ final class ClipboardManager: ClipboardManaging {
     /// paste for 22 s. Data from apps on this Mac arrives well within this.
     nonisolated static let saveLimitMs = 1_000
 
+    /// Returns true when the pasteboard advertises a remote Continuity /
+    /// Universal Clipboard item. Reading its data synchronously or even on a
+    /// background thread can hang up to 20 s AND hold macOS's NSPasteboard IPC
+    /// lock, stalling subsequent `clearContents()` / `setString()` calls too.
+    nonisolated static func containsRemoteClipboardContent(types: [NSPasteboard.PasteboardType]) -> Bool {
+        types.contains { type in
+            let raw = type.rawValue
+            return raw.localizedCaseInsensitiveContains("remote-clipboard")
+        }
+    }
+
     private struct PrefetchedSnapshot: Sendable {
         let changeCount: Int
         let task: Task<[SavedItem]?, Never>
     }
 
     private let pasteboard: NSPasteboard
-    private let readItems: @Sendable () -> [SavedItem]
+    private let readItemsProvider: @Sendable () -> [SavedItem]?
     private let prefetched = OSAllocatedUnfairLock<PrefetchedSnapshot?>(initialState: nil)
+    /// Change count that already timed out reading; avoids launching a second
+    /// overlapping stuck read against NSPasteboard for the same changeCount.
+    private let timedOutChangeCount = OSAllocatedUnfairLock<Int?>(initialState: nil)
 
     /// - Parameters:
     ///   - pasteboard: the pasteboard to manage. Tests pass a private one, so
@@ -64,32 +98,51 @@ final class ClipboardManager: ClipboardManaging {
         // Read off the main thread by `save(giveUpAfterMs:)`, which a
         // pasteboard allows even while this thread writes to it.
         nonisolated(unsafe) let pasteboardToRead = pasteboard
-        self.readItems = readItems ?? { ClipboardManager.readItems(from: pasteboardToRead) }
+        if let readItems {
+            self.readItemsProvider = { readItems() }
+        } else {
+            self.readItemsProvider = { ClipboardManager.readItemsIfLocal(from: pasteboardToRead) }
+        }
     }
 
     func save() -> [SavedItem] {
-        readItems()
+        readItemsProvider() ?? []
     }
 
     /// Reads the current pasteboard in the background while the user is still
     /// speaking, keyed by `changeCount`. When `save(giveUpAfterMs:)` runs at
     /// paste time and the pasteboard hasn't changed, it reuses the completed
-    /// snapshot (or a known timeout for an unreachable Universal Clipboard
-    /// item) in 0 ms instead of blocking paste.
+    /// snapshot (or a known timeout / remote-clipboard skip) in 0 ms instead
+    /// of blocking paste.
     func prepareSnapshot() {
         prepareSnapshot(giveUpAfterMs: Self.saveLimitMs)
     }
 
     func prepareSnapshot(giveUpAfterMs limitMs: Int) {
         let count = changeCount
+        if timedOutChangeCount.withLock({ $0 == count }) {
+            return
+        }
+        // Fast-path: if the pasteboard holds a remote Continuity / Universal
+        // Clipboard item, avoid spawning any thread that could lock NSPasteboard.
+        if let topTypes = pasteboard.types, Self.containsRemoteClipboardContent(types: topTypes) {
+            let task = Task<[SavedItem]?, Never> { nil }
+            prefetched.withLock { $0 = PrefetchedSnapshot(changeCount: count, task: task) }
+            return
+        }
         let alreadyPrefetched = prefetched.withLock { current in
             current?.changeCount == count
         }
         guard !alreadyPrefetched else { return }
 
-        let readItems = self.readItems
+        let readItems = self.readItemsProvider
+        let timedOutLock = self.timedOutChangeCount
         let task = Task<[SavedItem]?, Never>(priority: .userInitiated) {
-            await Self.readWithTimeout(readItems: readItems, limitMs: limitMs)
+            let result = await Self.readWithTimeout(readItems: readItems, limitMs: limitMs)
+            if result == nil {
+                timedOutLock.withLock { $0 = count }
+            }
+            return result
         }
         prefetched.withLock { $0 = PrefetchedSnapshot(changeCount: count, task: task) }
     }
@@ -115,11 +168,22 @@ final class ClipboardManager: ClipboardManaging {
             }
             // Clipboard changed while awaiting the prefetch; read the newer contents.
         }
-        return await Self.readWithTimeout(readItems: readItems, limitMs: limitMs)
+        let freshCount = changeCount
+        if timedOutChangeCount.withLock({ $0 == freshCount }) {
+            return nil
+        }
+        if let topTypes = pasteboard.types, Self.containsRemoteClipboardContent(types: topTypes) {
+            return nil
+        }
+        let result = await Self.readWithTimeout(readItems: readItemsProvider, limitMs: limitMs)
+        if result == nil {
+            timedOutChangeCount.withLock { $0 = freshCount }
+        }
+        return result
     }
 
     private static func readWithTimeout(
-        readItems: @escaping @Sendable () -> [SavedItem],
+        readItems: @escaping @Sendable () -> [SavedItem]?,
         limitMs: Int
     ) async -> [SavedItem]? {
         await withCheckedContinuation { continuation in
@@ -142,12 +206,21 @@ final class ClipboardManager: ClipboardManaging {
         }
     }
 
-    nonisolated static func readItems(from pasteboard: NSPasteboard) -> [SavedItem] {
+    /// Reads local pasteboard items, returning `nil` immediately without
+    /// touching item data when the pasteboard advertises remote Universal
+    /// Clipboard content.
+    nonisolated static func readItemsIfLocal(from pasteboard: NSPasteboard) -> [SavedItem]? {
+        if let topTypes = pasteboard.types, containsRemoteClipboardContent(types: topTypes) {
+            return nil
+        }
         guard let items = pasteboard.pasteboardItems else { return [] }
+        if items.contains(where: { containsRemoteClipboardContent(types: $0.types) }) {
+            return nil
+        }
 
         return items.compactMap { item -> SavedItem? in
             var dataByType: [NSPasteboard.PasteboardType: Data] = [:]
-            let types = item.types.filter { !$0.rawValue.contains("promise") }
+            let types = item.types.filter { !$0.rawValue.localizedCaseInsensitiveContains("promise") }
 
             for type in types {
                 if let data = item.data(forType: type) {
@@ -160,7 +233,36 @@ final class ClipboardManager: ClipboardManaging {
         }
     }
 
+    nonisolated static func readItems(from pasteboard: NSPasteboard) -> [SavedItem] {
+        readItemsIfLocal(from: pasteboard) ?? []
+    }
+
     func restore(_ savedItems: [SavedItem]) {
+        Self.writeItems(savedItems, to: pasteboard)
+        if !savedItems.isEmpty {
+            Logger.injection.info("Clipboard restored with \(savedItems.count) item(s)")
+        }
+    }
+
+    func restoreInBackgroundIfUnchanged(
+        _ savedItems: [SavedItem],
+        expectedChangeCount: Int
+    ) async -> Bool {
+        nonisolated(unsafe) let targetPasteboard = pasteboard
+        let restored = await Task.detached(priority: .utility) {
+            guard targetPasteboard.changeCount == expectedChangeCount else {
+                return false
+            }
+            Self.writeItems(savedItems, to: targetPasteboard)
+            return true
+        }.value
+        if restored, !savedItems.isEmpty {
+            Logger.injection.info("Clipboard restored with \(savedItems.count) item(s) in background")
+        }
+        return restored
+    }
+
+    private nonisolated static func writeItems(_ savedItems: [SavedItem], to pasteboard: NSPasteboard) {
         pasteboard.clearContents()
 
         guard !savedItems.isEmpty else { return }
@@ -174,7 +276,6 @@ final class ClipboardManager: ClipboardManaging {
         }
 
         pasteboard.writeObjects(pasteboardItems)
-        Logger.injection.info("Clipboard restored with \(savedItems.count) item(s)")
     }
 
     func setString(_ string: String) {

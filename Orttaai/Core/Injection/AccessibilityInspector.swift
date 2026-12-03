@@ -168,11 +168,42 @@ nonisolated enum SelectionPeek: Equatable, Sendable {
     case secureField
 }
 
+/// Opaque token returned by an AX observation; calling `invalidate()` tears
+/// down the run-loop observer immediately instead of waiting for deallocation.
+protocol CancellableObservation: AnyObject {
+    func invalidate()
+}
+
+/// Reusable handle to one focused UI element during a single injection so the
+/// secure-field check, pre-paste snapshot, event-driven AXObserver, and
+/// verification reads all target the same element without repeating
+/// `kAXFocusedUIElementAttribute` lookups.
+protocol FocusedElementSession: AnyObject {
+    var details: AXInspection<FocusedElementDetails> { get }
+    var elementID: Int? { get }
+    func readTextSnapshot() -> AXInspection<FocusedTextSnapshot>
+    func observeChanges(_ onChange: @escaping () -> Void) -> (any CancellableObservation)?
+    func insertText(_ text: String) -> Bool
+}
+
+/// Outcome of acquiring a reusable `FocusedElementSession`.
+/// Distinguishing `.unavailable` from `.unsupported` ensures callers never
+/// retry `focusedElementDetails` (which would double the 3.0 s AX timeout)
+/// after a real lookup already failed or timed out.
+enum FocusedElementSessionStart {
+    case session(any FocusedElementSession)
+    case unavailable
+    case unsupported
+}
+
 /// Testable seam over the Accessibility API so unit tests can drive the real
 /// secure-field and paste-verification decision logic without live AX calls.
 protocol AccessibilityInspecting: AnyObject {
     func focusedElementDetails(processIdentifier: pid_t?) -> AXInspection<FocusedElementDetails>
     func focusedElementTextSnapshot(processIdentifier: pid_t?) -> AXInspection<FocusedTextSnapshot>
+    /// Captures the currently focused element and its secure-field details in
+    /// one lookup so subsequent snapshot/observer/insert calls reuse the handle.
+    func beginFocusedElementSession(processIdentifier: pid_t?) -> FocusedElementSessionStart
     /// Inserts text at the caret via kAXSelectedTextAttribute.
     /// Returns true when the AX API accepted the write.
     func insertTextAtFocus(_ text: String, processIdentifier: pid_t?) -> Bool
@@ -186,6 +217,8 @@ protocol AccessibilityInspecting: AnyObject {
 }
 
 extension AccessibilityInspecting {
+    func beginFocusedElementSession(processIdentifier: pid_t?) -> FocusedElementSessionStart { .unsupported }
+
     func peekSelectedText(processIdentifier: pid_t?) async -> SelectionPeek {
         let details = focusedElementDetails(processIdentifier: processIdentifier)
         if TextInjectionService.assessSecureField(details) == .blocked {
@@ -230,11 +263,29 @@ final class SystemAccessibilityInspector: AccessibilityInspecting, FocusedFieldR
         self.copyFocusedElement = copyFocusedElement
     }
 
+    func beginFocusedElementSession(processIdentifier: pid_t?) -> FocusedElementSessionStart {
+        guard let pid = processIdentifier,
+              let element = focusedElement(processIdentifier: pid, policy: .secureFieldCheck) else {
+            return .unavailable
+        }
+        let details = Self.readDetails(from: element)
+        return .session(SystemFocusedElementSession(
+            inspector: self,
+            processIdentifier: pid,
+            element: element,
+            details: details
+        ))
+    }
+
     func focusedElementDetails(processIdentifier: pid_t?) -> AXInspection<FocusedElementDetails> {
         guard let element = focusedElement(processIdentifier: processIdentifier, policy: .secureFieldCheck) else {
             return .axError
         }
-        guard let values = Self.readMultipleAttributes(
+        return Self.readDetails(from: element)
+    }
+
+    nonisolated fileprivate static func readDetails(from element: AXUIElement) -> AXInspection<FocusedElementDetails> {
+        guard let values = readMultipleAttributes(
             element,
             [kAXRoleAttribute, kAXSubroleAttribute, kAXRoleDescriptionAttribute]
         ) else {
@@ -256,20 +307,97 @@ final class SystemAccessibilityInspector: AccessibilityInspecting, FocusedFieldR
         guard let element = focusedElement(processIdentifier: processIdentifier, policy: .verification) else {
             return .axError
         }
+        return Self.readTextSnapshot(from: element)
+    }
 
-        // Batch all three attributes in one AX IPC round-trip. An unanswered
-        // read reports the whole snapshot as unreadable (inconclusive).
-        guard let values = Self.readMultipleAttributes(
+    fileprivate enum DirectSnapshotResult {
+        case value(FocusedTextSnapshot)
+        case staleElement
+        case axError
+    }
+
+    nonisolated fileprivate static func readDirectTextSnapshot(from element: AXUIElement) -> DirectSnapshotResult {
+        var valuesRef: CFArray?
+        let attributes = [kAXValueAttribute, kAXSelectedTextAttribute, kAXSelectedTextRangeAttribute]
+        let result = AXUIElementCopyMultipleAttributeValues(
             element,
-            [kAXValueAttribute, kAXSelectedTextAttribute, kAXSelectedTextRangeAttribute]
-        ) else {
+            attributes as CFArray,
+            [],
+            &valuesRef
+        )
+        if result == .invalidUIElement {
+            return .staleElement
+        }
+        if AXTimeoutPolicy.indicatesUnresponsiveTarget(result) {
             return .axError
         }
+        guard result == .success, let array = valuesRef as? [AnyObject], array.count == attributes.count else {
+            return .axError
+        }
+        var output: [AnyObject?] = []
+        output.reserveCapacity(attributes.count)
+        for item in array {
+            if CFGetTypeID(item) == AXValueGetTypeID() {
+                // swiftlint:disable:next force_cast
+                let axVal = item as! AXValue
+                if AXValueGetType(axVal) == .axError {
+                    var attrError = AXError.success
+                    if AXValueGetValue(axVal, .axError, &attrError) {
+                        if attrError == .invalidUIElement { return .staleElement }
+                        if AXTimeoutPolicy.indicatesUnresponsiveTarget(attrError) { return .axError }
+                    }
+                    output.append(nil)
+                    continue
+                }
+            }
+            output.append(item)
+        }
         return .value(FocusedTextSnapshot(
-            value: values[0] as? String,
-            selectedText: values[1] as? String,
-            selectedRange: Self.textRange(from: values[2])
+            value: output[0] as? String,
+            selectedText: output[1] as? String,
+            selectedRange: textRange(from: output[2])
         ))
+    }
+
+    nonisolated fileprivate static func readTextSnapshot(from element: AXUIElement) -> AXInspection<FocusedTextSnapshot> {
+        switch readDirectTextSnapshot(from: element) {
+        case .value(let snapshot): return .value(snapshot)
+        case .staleElement, .axError: return .axError
+        }
+    }
+
+    fileprivate func applyVerificationTimeout(to element: AXUIElement) {
+        applyTimeout(element, AXTimeoutPolicy.verification.seconds)
+    }
+
+    fileprivate enum DirectInsertResult {
+        case inserted
+        case staleElement
+        case rejected
+    }
+
+    fileprivate func insertText(_ text: String, into element: AXUIElement) -> DirectInsertResult {
+        var settable = DarwinBoolean(false)
+        let settableResult = AXUIElementIsAttributeSettable(
+            element,
+            kAXSelectedTextAttribute as CFString,
+            &settable
+        )
+        if settableResult == .invalidUIElement {
+            return .staleElement
+        }
+        guard settableResult == .success, settable.boolValue else {
+            return .rejected
+        }
+        let setResult = AXUIElementSetAttributeValue(
+            element,
+            kAXSelectedTextAttribute as CFString,
+            text as CFString
+        )
+        if setResult == .invalidUIElement {
+            return .staleElement
+        }
+        return setResult == .success ? .inserted : .rejected
     }
 
     /// Reads the field's text only after checking it is not a secure field.
@@ -337,23 +465,7 @@ final class SystemAccessibilityInspector: AccessibilityInspecting, FocusedFieldR
         guard let element = focusedElement(processIdentifier: processIdentifier, policy: .verification) else {
             return false
         }
-
-        var settable = DarwinBoolean(false)
-        let settableResult = AXUIElementIsAttributeSettable(
-            element,
-            kAXSelectedTextAttribute as CFString,
-            &settable
-        )
-        guard settableResult == .success, settable.boolValue else {
-            return false
-        }
-
-        let setResult = AXUIElementSetAttributeValue(
-            element,
-            kAXSelectedTextAttribute as CFString,
-            text as CFString
-        )
-        return setResult == .success
+        return insertText(text, into: element) == .inserted
     }
 
     /// Reads on a background queue with the short timeout, so an app that
@@ -529,43 +641,211 @@ final class SystemAccessibilityInspector: AccessibilityInspecting, FocusedFieldR
     }
 }
 
-/// Value-changed notifications from one element, and the element going away
-/// (true), delivered on the main run loop until the observation is released.
-private final class AXValueChangeObservation {
-    private let observer: AXObserver
-    private let element: AXUIElement
-    private var destroyedObserved = false
-    let onChange: (_ destroyed: Bool) -> Void
+/// Value-changed (and optionally selection-changed) notifications from one
+/// element, delivered on the main run loop until invalidated or released.
+private final class AXValueChangeObservation: CancellableObservation {
+    /// Heap-allocated box retained as the `AXObserver` refcon until `tearDown`
+    /// removes the run-loop source on the main thread, preventing any
+    /// use-after-free even if the observation is deallocated off-main.
+    private final class CallbackBox: @unchecked Sendable {
+        let invalidated = OSAllocatedUnfairLock<Bool>(initialState: false)
+        var onChange: ((_ destroyed: Bool) -> Void)?
+        init(_ onChange: @escaping (_ destroyed: Bool) -> Void) {
+            self.onChange = onChange
+        }
+    }
 
-    init?(processIdentifier: pid_t, element: AXUIElement, onChange: @escaping (_ destroyed: Bool) -> Void) {
+    private nonisolated(unsafe) let observer: AXObserver
+    private nonisolated(unsafe) let element: AXUIElement
+    private let valueObserved: Bool
+    private let selectionObserved: Bool
+    private let destroyedObserved: Bool
+    private let box: CallbackBox
+    private nonisolated(unsafe) let retainedBoxRefcon: UnsafeMutableRawPointer
+
+    init?(
+        processIdentifier: pid_t,
+        element: AXUIElement,
+        includeSelectionChanges: Bool = false,
+        observeDestroyed: Bool = true,
+        onChange: @escaping (_ destroyed: Bool) -> Void
+    ) {
         var created: AXObserver?
         let callback: AXObserverCallback = { _, _, notification, refcon in
             guard let refcon else { return }
-            let observation = Unmanaged<AXValueChangeObservation>.fromOpaque(refcon).takeUnretainedValue()
+            let box = Unmanaged<CallbackBox>.fromOpaque(refcon).takeUnretainedValue()
             let destroyed = (notification as String) == kAXUIElementDestroyedNotification
-            MainActor.assumeIsolated { observation.onChange(destroyed) }
+            MainActor.assumeIsolated {
+                guard !box.invalidated.withLock({ $0 }) else { return }
+                box.onChange?(destroyed)
+            }
         }
         guard AXObserverCreate(processIdentifier, callback, &created) == .success, let created else { return nil }
-        observer = created
-        self.element = element
-        self.onChange = onChange
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
-        guard AXObserverAddNotification(created, element, kAXValueChangedNotification as CFString, refcon) == .success else {
+
+        let callbackBox = CallbackBox(onChange)
+        let refcon = Unmanaged.passRetained(callbackBox).toOpaque()
+
+        let addedValue = AXObserverAddNotification(
+            created, element, kAXValueChangedNotification as CFString, refcon
+        ) == .success
+        // Rich Electron/Chromium editors (ProseMirror, Lexical, Tiptap) may
+        // fire selected-text-changed even before or instead of value-changed.
+        let addedSelection = includeSelectionChanges && AXObserverAddNotification(
+            created, element, kAXSelectedTextChangedNotification as CFString, refcon
+        ) == .success
+        guard addedValue || addedSelection else {
+            Unmanaged<CallbackBox>.fromOpaque(refcon).release()
             return nil
         }
         // Optional: not every app reports it, and the timed reads catch a
-        // field that went away anyway.
-        destroyedObserved = AXObserverAddNotification(
+        // field that went away anyway. Skip for transient paste verification
+        // to save two Mach IPCs (add + remove) on the critical path.
+        let addedDestroyed = observeDestroyed && AXObserverAddNotification(
             created, element, kAXUIElementDestroyedNotification as CFString, refcon
         ) == .success
-        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .defaultMode)
+
+        observer = created
+        self.element = element
+        valueObserved = addedValue
+        selectionObserved = addedSelection
+        destroyedObserved = addedDestroyed
+        box = callbackBox
+        retainedBoxRefcon = refcon
+
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .commonModes)
+    }
+
+    nonisolated func invalidate() {
+        let shouldTearDown = box.invalidated.withLock { already -> Bool in
+            if already { return false }
+            already = true
+            return true
+        }
+        guard shouldTearDown else { return }
+
+        nonisolated(unsafe) let observerToRemove = observer
+        nonisolated(unsafe) let elementToRemove = element
+        nonisolated(unsafe) let refconToRelease = retainedBoxRefcon
+        let removeValue = valueObserved
+        let removeSelection = selectionObserved
+        let removeDestroyed = destroyedObserved
+        let callbackBox = box
+        let tearDown: @Sendable () -> Void = {
+            if removeValue {
+                AXObserverRemoveNotification(observerToRemove, elementToRemove, kAXValueChangedNotification as CFString)
+            }
+            if removeSelection {
+                AXObserverRemoveNotification(observerToRemove, elementToRemove, kAXSelectedTextChangedNotification as CFString)
+            }
+            if removeDestroyed {
+                AXObserverRemoveNotification(observerToRemove, elementToRemove, kAXUIElementDestroyedNotification as CFString)
+            }
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observerToRemove), .commonModes)
+            callbackBox.onChange = nil
+            Unmanaged<CallbackBox>.fromOpaque(refconToRelease).release()
+        }
+        if Thread.isMainThread {
+            tearDown()
+        } else {
+            DispatchQueue.main.async(execute: tearDown)
+        }
     }
 
     deinit {
-        AXObserverRemoveNotification(observer, element, kAXValueChangedNotification as CFString)
-        if destroyedObserved {
-            AXObserverRemoveNotification(observer, element, kAXUIElementDestroyedNotification as CFString)
+        invalidate()
+    }
+}
+
+private final class SystemFocusedElementSession: FocusedElementSession {
+    private let inspector: SystemAccessibilityInspector
+    private let processIdentifier: pid_t
+    private var element: AXUIElement
+    private var isStale = false
+    let details: AXInspection<FocusedElementDetails>
+    private var verificationTimeoutApplied = false
+
+    var elementID: Int? {
+        isStale ? nil : Int(bitPattern: CFHash(element))
+    }
+
+    init(
+        inspector: SystemAccessibilityInspector,
+        processIdentifier: pid_t,
+        element: AXUIElement,
+        details: AXInspection<FocusedElementDetails>
+    ) {
+        self.inspector = inspector
+        self.processIdentifier = processIdentifier
+        self.element = element
+        self.details = details
+    }
+
+    private func ensureVerificationTimeout() {
+        if !verificationTimeoutApplied {
+            inspector.applyVerificationTimeout(to: element)
+            verificationTimeoutApplied = true
         }
-        CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+    }
+
+    func readTextSnapshot() -> AXInspection<FocusedTextSnapshot> {
+        ensureVerificationTimeout()
+        switch SystemAccessibilityInspector.readDirectTextSnapshot(from: element) {
+        case .value(let snapshot):
+            return .value(snapshot)
+        case .staleElement:
+            // Refresh the focused element handle so subsequent polls and
+            // `elementID` (handed to EditLearningWatcher) refer to the live element.
+            guard let refreshed = inspector.focusedElement(
+                processIdentifier: processIdentifier,
+                policy: .verification
+            ) else {
+                isStale = true
+                return .axError
+            }
+            element = refreshed
+            isStale = false
+            verificationTimeoutApplied = true
+            return SystemAccessibilityInspector.readTextSnapshot(from: refreshed)
+        case .axError:
+            return .axError
+        }
+    }
+
+    func observeChanges(_ onChange: @escaping () -> Void) -> (any CancellableObservation)? {
+        // Lower the element's timeout from 3.0 s (secure-field check) to 0.4 s
+        // BEFORE attaching the observer so AXObserverAdd/Remove never stall.
+        ensureVerificationTimeout()
+        return AXValueChangeObservation(
+            processIdentifier: processIdentifier,
+            element: element,
+            includeSelectionChanges: true,
+            observeDestroyed: false
+        ) { destroyed in
+            if !destroyed {
+                onChange()
+            }
+        }
+    }
+
+    func insertText(_ text: String) -> Bool {
+        ensureVerificationTimeout()
+        switch inspector.insertText(text, into: element) {
+        case .inserted:
+            return true
+        case .rejected:
+            return false
+        case .staleElement:
+            guard let refreshed = inspector.focusedElement(
+                processIdentifier: processIdentifier,
+                policy: .verification
+            ) else {
+                isStale = true
+                return false
+            }
+            element = refreshed
+            isStale = false
+            verificationTimeoutApplied = true
+            return inspector.insertText(text, into: refreshed) == .inserted
+        }
     }
 }

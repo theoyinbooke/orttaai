@@ -84,4 +84,26 @@ final class CoachSceneTests: XCTestCase {
         XCTAssertEqual(rows.map(\.answered), [0, 0])
         XCTAssertTrue(rows.allSatisfy { $0.agreement == nil && $0.msPerAnswer == nil })
     }
+
+    func testCoachSnapshotEqualityIgnoresBuiltAtTimestamp() throws {
+        let db = try makeDatabase()
+        let first = CoachSnapshotBuilder.build(
+            inputs: [], habits: [], apps: [], overrides: [:], quotes: { _ in [:] }, now: now
+        )
+        let second = CoachSnapshotBuilder.build(
+            inputs: [], habits: [], apps: [], overrides: [:], quotes: { _ in [:] }, now: now.addingTimeInterval(60)
+        )
+        XCTAssertEqual(first, second, "Identical Coach snapshots with different builtAt timestamps must compare equal")
+        _ = db
+    }
+
+    func testCoachIndexesMigrationCreatesExpectedIndexes() throws {
+        let db = try makeDatabase()
+        let indexes = try db.dbQueue.read { db in
+            try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type = 'index'")
+        }
+        XCTAssertTrue(indexes.contains("idx_coach_judgement_model_question"))
+        XCTAssertTrue(indexes.contains("idx_coach_judgement_judgedAt"))
+        XCTAssertTrue(indexes.contains("idx_coach_metric_version"))
+    }
 }

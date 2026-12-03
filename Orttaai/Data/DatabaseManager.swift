@@ -82,7 +82,16 @@ final class DatabaseManager {
     private nonisolated static func sharedQueue(at databaseURL: URL) throws -> DatabaseQueue {
         try sharedQueues.withLock { queues in
             if let queue = queues[databaseURL.path] { return queue }
-            let queue = try DatabaseQueue(path: databaseURL.path)
+            var config = Configuration()
+            config.prepareDatabase { db in
+                // WAL + NORMAL gives crash-safe durability while eliminating the
+                // rollback-journal double-F_FULLFSYNC stall (~6-18 ms per write)
+                // on the pre-injection dictation history save path.
+                _ = try String.fetchOne(db, sql: "PRAGMA journal_mode = WAL")
+                try db.execute(sql: "PRAGMA synchronous = NORMAL")
+                try db.execute(sql: "PRAGMA busy_timeout = 5000")
+            }
+            let queue = try DatabaseQueue(path: databaseURL.path, configuration: config)
             queues[databaseURL.path] = queue
             return queue
         }
@@ -147,7 +156,11 @@ final class DatabaseManager {
         if let source {
             try source.backup(to: destinationQueue)
         } else {
-            let sourceQueue = try DatabaseQueue(path: databaseURL.path)
+            var sourceConfig = Configuration()
+            sourceConfig.prepareDatabase { db in
+                try db.execute(sql: "PRAGMA busy_timeout = 5000")
+            }
+            let sourceQueue = try DatabaseQueue(path: databaseURL.path, configuration: sourceConfig)
             try sourceQueue.backup(to: destinationQueue)
         }
 
@@ -746,6 +759,27 @@ final class DatabaseManager {
 
         migrator.registerMigration(SyncSchema.changeFeedMigrationIdentifier) { db in
             try SyncSchema.addChangeFeed(db)
+        }
+
+        migrator.registerMigration("v26_coach_indexes") { db in
+            try db.create(
+                index: "idx_coach_judgement_model_question",
+                on: "coach_judgement",
+                columns: ["model", "question"],
+                ifNotExists: true
+            )
+            try db.create(
+                index: "idx_coach_judgement_judgedAt",
+                on: "coach_judgement",
+                columns: ["judgedAt"],
+                ifNotExists: true
+            )
+            try db.create(
+                index: "idx_coach_metric_version",
+                on: "coach_metric",
+                columns: ["metricsVersion"],
+                ifNotExists: true
+            )
         }
 
         return migrator
