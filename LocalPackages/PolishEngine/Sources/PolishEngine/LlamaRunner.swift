@@ -65,6 +65,7 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
     private let vocab: OpaquePointer
     private let threads: Int32
     private let useGPU: Bool
+    private let quantizeKVCache: Bool
     /// Prompt tokens currently resident in `self.context`'s KV cache, used to
     /// skip re-prefilling shared prefixes (such as S1-mini's constant system +
     /// control header or multi-turn chat history).
@@ -110,7 +111,8 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
         contextLength: Int = 1_024,
         maxContextLength: Int = 4_096,
         threads: Int32 = LlamaRunner.defaultThreads,
-        useGPU: Bool = true
+        useGPU: Bool = true,
+        quantizeKVCache: Bool = false
     ) throws {
         _ = Self.backend
         let started = Date()
@@ -132,7 +134,7 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
             throw Failure.loadFailed(path)
         }
 
-        guard let context = Self.makeContext(model, length: contextLength, threads: threads, useGPU: useGPU) else {
+        guard let context = Self.makeContext(model, length: contextLength, threads: threads, useGPU: useGPU, quantizeKVCache: quantizeKVCache) else {
             llama_model_free(model)
             throw Failure.contextFailed
         }
@@ -142,6 +144,7 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
         self.vocab = llama_model_get_vocab(model)
         self.threads = threads
         self.useGPU = useGPU
+        self.quantizeKVCache = quantizeKVCache
         self.contextLength = contextLength
         self.maxContextLength = max(contextLength, maxContextLength)
         self.modelBytes = llama_model_size(model)
@@ -153,7 +156,13 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
         llama_model_free(model)
     }
 
-    private static func makeContext(_ model: OpaquePointer, length: Int, threads: Int32, useGPU: Bool) -> OpaquePointer? {
+    private static func makeContext(
+        _ model: OpaquePointer,
+        length: Int,
+        threads: Int32,
+        useGPU: Bool,
+        quantizeKVCache: Bool
+    ) -> OpaquePointer? {
         var contextParams = llama_context_default_params()
         contextParams.n_ctx = UInt32(length)
         contextParams.n_batch = 512
@@ -163,22 +172,26 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
         contextParams.offload_kqv = useGPU
         contextParams.op_offload = useGPU
         if useGPU {
-            contextParams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
-            contextParams.type_k = GGML_TYPE_Q8_0
-            contextParams.type_v = GGML_TYPE_Q8_0
-            contextParams.no_perf = true
-            if let ctx = llama_init_from_model(model, contextParams) {
-                return ctx
+            if quantizeKVCache {
+                contextParams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
+                contextParams.type_k = GGML_TYPE_Q8_0
+                contextParams.type_v = GGML_TYPE_Q8_0
+                contextParams.no_perf = true
+                if let ctx = llama_init_from_model(model, contextParams) {
+                    return ctx
+                }
+                // Fall back to default F16 KV + auto Flash Attention if a model
+                // architecture rejects Q8_0 KV or forced Flash Attention.
+                contextParams = llama_context_default_params()
+                contextParams.n_ctx = UInt32(length)
+                contextParams.n_batch = 512
+                contextParams.n_ubatch = 512
+                contextParams.n_threads = threads
+                contextParams.n_threads_batch = threads
+                contextParams.offload_kqv = true
+                contextParams.op_offload = true
             }
-            // Fall back to F16 KV cache if a model architecture rejects Q8_0 KV.
-            contextParams = llama_context_default_params()
-            contextParams.n_ctx = UInt32(length)
-            contextParams.n_batch = 512
-            contextParams.n_ubatch = 512
-            contextParams.n_threads = threads
-            contextParams.n_threads_batch = threads
-            contextParams.offload_kqv = true
-            contextParams.op_offload = true
+            contextParams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO
         }
         contextParams.no_perf = true
         return llama_init_from_model(model, contextParams)
@@ -206,7 +219,7 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
         var length = contextLength
         if tokens.count + maxTokens > contextLength, maxContextLength > contextLength {
             length = min(maxContextLength, tokens.count + maxTokens)
-            guard let larger = Self.makeContext(model, length: length, threads: threads, useGPU: useGPU) else {
+            guard let larger = Self.makeContext(model, length: length, threads: threads, useGPU: useGPU, quantizeKVCache: quantizeKVCache) else {
                 throw Failure.contextFailed
             }
             context = larger

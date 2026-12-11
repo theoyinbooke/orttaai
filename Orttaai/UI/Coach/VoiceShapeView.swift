@@ -15,13 +15,24 @@ struct VoiceShapeView: View {
     var then: [CoachAxis: Double]
     var showsLabels = true
     var labelFont: Font = .system(size: 13, weight: .semibold)
+    var selectedAxis: CoachAxis? = nil
+    var onSelectAxis: ((CoachAxis) -> Void)? = nil
 
-    init(shape: CoachShape, showsThen: Bool = true, showsLabels: Bool = true, labelFont: Font = .system(size: 13, weight: .semibold)) {
+    init(
+        shape: CoachShape,
+        showsThen: Bool = true,
+        showsLabels: Bool = true,
+        labelFont: Font = .system(size: 13, weight: .semibold),
+        selectedAxis: CoachAxis? = nil,
+        onSelectAxis: ((CoachAxis) -> Void)? = nil
+    ) {
         axes = shape.axes
         now = shape.nowAxes
         then = showsThen ? shape.thenAxes : [:]
         self.showsLabels = showsLabels
         self.labelFont = labelFont
+        self.selectedAxis = selectedAxis
+        self.onSelectAxis = onSelectAxis
     }
 
     var body: some View {
@@ -67,16 +78,35 @@ struct VoiceShapeView: View {
                 }
                 if showsLabels {
                     ForEach(Array(axes.enumerated()), id: \.element) { index, axis in
-                        label(axis)
-                            .font(labelFont)
-                            .foregroundStyle(now[axis] == nil ? CoachStyle.muted : CoachStyle.ink2)
-                            .fixedSize()
-                            .position(point(index, 1, center, radius + 34 * side / 440))
+                        let isSelected = selectedAxis == axis
+                        let pos = point(index, 1, center, radius + 34 * side / 440)
+                        if let onSelectAxis {
+                            Button {
+                                onSelectAxis(axis)
+                            } label: {
+                                label(axis)
+                                    .font(labelFont)
+                                    .foregroundStyle(isSelected ? Color.orttaai(light: "FFFFFF", dark: "1B1917") : now[axis] == nil ? CoachStyle.muted : CoachStyle.ink2)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Capsule().fill(isSelected ? Color.Orttaai.accent : CoachStyle.wash(0.05)))
+                                    .fixedSize()
+                            }
+                            .buttonStyle(.plain)
+                            .position(pos)
+                            .help("Click to practise \(axis.title)")
+                        } else {
+                            label(axis)
+                                .font(labelFont)
+                                .foregroundStyle(now[axis] == nil ? CoachStyle.muted : CoachStyle.ink2)
+                                .fixedSize()
+                                .position(pos)
+                        }
                     }
                 }
             }
         }
-        .accessibilityElement(children: .ignore)
+        .accessibilityElement(children: onSelectAxis == nil ? .ignore : .contain)
         .accessibilityLabel(accessibilityText)
     }
 

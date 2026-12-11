@@ -179,6 +179,8 @@ final class DictationCoordinator {
     /// Changes whenever the silence monitor starts, so a verdict that
     /// arrives after its recording ended is dropped.
     private var voiceListeningSession = UUID()
+    private var practiceVoiceTask: Task<Void, Never>?
+    private var practiceSpeechActive: Bool?
     /// Snapshot of transcription settings + vocabulary terms already synced to
     /// `transcriptionService` for the active recording, so stop-time finalization
     /// skips redundant actor hops when nothing changed mid-recording.
@@ -191,6 +193,7 @@ final class DictationCoordinator {
         let selectedModelID: String
         let vocabularyBiasTerms: [String]
         let wordBoostTerms: [WordBoostTerm]
+        let soundAnchorRevision: UInt64
     }
 
     private var sessionSyncedSnapshot: SessionSyncSnapshot?
@@ -223,7 +226,10 @@ final class DictationCoordinator {
         self.historyStore = databaseManager
         self.settings = settings
         self.selectionCapture = selectionCapture ?? SelectionCaptureService()
-        self.editProcessor = editProcessor ?? EditCommandProcessor(settings: settings)
+        self.editProcessor = editProcessor ?? EditCommandProcessor(
+            settings: settings,
+            wordHintsProvider: { (textProcessor as? WordBoostVocabularyProviding)?.wordBoostTerms().map(\.text) ?? [] }
+        )
         self.now = now
     }
 
@@ -1654,7 +1660,8 @@ final class DictationCoordinator {
                 ? settings.expressModel.modelID
                 : settings.applyLanguageOptimizedSmallModelSelection(),
             vocabularyBiasTerms: sessionVocabularyBiasTerms(),
-            wordBoostTerms: sessionWordBoostTerms()
+            wordBoostTerms: sessionWordBoostTerms(),
+            soundAnchorRevision: SoundAnchorStore.shared.currentRevision
         )
     }
 
@@ -1763,12 +1770,17 @@ extension DictationCoordinator {
 
     /// Records a rep on the dictation microphone, running the same incremental
     /// background ASR loop as Dictation so decoding overlaps with speaking and
-    /// trailing pauses. Nothing is pasted and nothing goes to History.
-    func startPracticeRecording() throws {
+    /// trailing pauses. Pass `monitorVoice: true` in hands-free Coach scenes
+    /// to stream Silero VAD verdicts off the main thread. Nothing is pasted
+    /// and nothing goes to History.
+    func startPracticeRecording(monitorVoice: Bool = false) throws {
         guard canStartPractice else { throw OrttaaiError.transcriptionFailed(underlying: CoachPracticeError.busy) }
         try audioService.startCapture(deviceID: settings.selectedInputDeviceID)
         isPracticeRecording = true
         practiceStartedAt = Date()
+        if monitorVoice {
+            startPracticeVoiceMonitor()
+        }
         startBackgroundDecodeLoop()
     }
 
@@ -1777,6 +1789,61 @@ extension DictationCoordinator {
     func practiceLevel() -> Float {
         guard isPracticeRecording else { return 0 }
         return min(1, audioService.audioLevel * 1.6)
+    }
+
+    /// Latest Silero VAD speech verdict for the active practice recording, or
+    /// `nil` if Silero isn't loaded yet (callers fall back to RMS level).
+    func practiceSpeechDetected() -> Bool? {
+        guard isPracticeRecording else { return nil }
+        return practiceSpeechActive
+    }
+
+    private func startPracticeVoiceMonitor() {
+        stopPracticeVoiceMonitor()
+        guard let detector = voiceDetector else { return }
+        let session = UUID()
+        voiceListeningSession = session
+        let audio = audioService
+        practiceVoiceTask = Task.detached(priority: .userInitiated) { [weak self] in
+            await detector.reset()
+            var scannedSamples = 0
+            let chunk = detector.chunkSampleCount
+            while !Task.isCancelled {
+                let available = audio.capturedSampleCount - scannedSamples
+                if available >= chunk {
+                    let count = (available / chunk) * chunk
+                    let snapshot = audio.currentSamplesSnapshot(from: scannedSamples)
+                    let slice = snapshot.count == count ? snapshot : Array(snapshot.prefix(count))
+                    do {
+                        let verdicts = try await detector.speech(in: slice)
+                        scannedSamples += count
+                        // If multiple 256ms chunks arrived together, preserve any
+                        // speech hit so a brief utterance isn't dropped by a trailing false.
+                        let latest: Bool? = verdicts.contains(true) ? true : verdicts.last
+                        await MainActor.run { [weak self] in
+                            guard let self, self.isPracticeRecording, self.voiceListeningSession == session else { return }
+                            if let latest {
+                                self.practiceSpeechActive = latest
+                            }
+                        }
+                    } catch {
+                        await MainActor.run { [weak self] in
+                            guard let self, self.voiceListeningSession == session else { return }
+                            self.practiceSpeechActive = nil
+                        }
+                        return
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(64))
+            }
+        }
+    }
+
+    private func stopPracticeVoiceMonitor() {
+        voiceListeningSession = UUID()
+        practiceVoiceTask?.cancel()
+        practiceVoiceTask = nil
+        practiceSpeechActive = nil
     }
 
     /// Loads the speech model (and optionally Polish) ahead of the first turn,
@@ -1814,6 +1881,7 @@ extension DictationCoordinator {
             isPracticeRecording = false
             practiceStartedAt = nil
         }
+        stopPracticeVoiceMonitor()
         stopBackgroundDecodePolling()
         let samples = audioService.stopCapture()
 
@@ -1872,6 +1940,7 @@ extension DictationCoordinator {
 
     func cancelPracticeRecording() {
         guard isPracticeRecording else { return }
+        stopPracticeVoiceMonitor()
         discardBackgroundDecodeSession()
         _ = audioService.stopCapture()
         isPracticeRecording = false

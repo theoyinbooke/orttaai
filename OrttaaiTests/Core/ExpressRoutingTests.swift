@@ -48,7 +48,7 @@ final class ExpressRoutingTests: XCTestCase {
 
     /// A storage base whose Express package has every file at its recorded
     /// size. Sparse files: a quarter-gigabyte package costs no disk space.
-    private func makeInstalledBase(withWordBoost: Bool = false, model: ExpressModel = .mini) throws -> URL {
+    private func makeInstalledBase(withWordBoost: Bool = false, model: ExpressModel = .defaultModel) throws -> URL {
         let base = try ModelProbeTestSupport.makeTemporaryDirectory()
         directories.append(base)
         let speech = ExpressModelStore.speech(for: model)
@@ -605,7 +605,7 @@ final class ExpressRoutingTests: XCTestCase {
         XCTAssertNil(settings.dictationModelIDForDisplay)
     }
 
-    func testDictationUsesExpressOnlyWhenOnAndEnglish() {
+    func testDictationUsesExpressCoreForItsLanguagesAndAutoDetect() {
         let settings = AppSettings()
         settings.selectedModelId = "openai_whisper-large-v3-v20240930"
         settings.dictationLanguage = "en"
@@ -616,6 +616,15 @@ final class ExpressRoutingTests: XCTestCase {
         settings.expressEngineEnabled = true
         XCTAssertEqual(settings.dictationModelID(), ExpressEngine.modelID)
 
+        settings.dictationLanguage = "fr"
+        XCTAssertEqual(settings.dictationModelID(), ExpressEngine.modelID)
+        settings.dictationLanguage = "auto"
+        XCTAssertEqual(settings.dictationModelID(), ExpressEngine.modelID)
+
+        settings.dictationLanguage = "yo"
+        XCTAssertEqual(settings.dictationModelID(), "openai_whisper-large-v3-v20240930")
+
+        settings.expressModel = .mini
         settings.dictationLanguage = "fr"
         XCTAssertEqual(settings.dictationModelID(), "openai_whisper-large-v3-v20240930")
     }
@@ -659,10 +668,26 @@ final class ExpressRoutingTests: XCTestCase {
         XCTAssertFalse(settings.isExpressWordBoostActive)
     }
 
-    func testUnknownExpressModelSettingFallsBackToMini() {
+    func testUnknownExpressModelSettingFallsBackToCore() {
         let settings = AppSettings()
         settings.expressModelRaw = "ultra-max"
-        XCTAssertEqual(settings.expressModel, .mini)
+        XCTAssertEqual(settings.expressModel, .core)
+    }
+
+    func testExpressLanguageIsForwardedOnLoadAndSettingsUpdate() async throws {
+        let backend = FakeExpressBackend(text: "Bonjour.")
+        let service = makeService(base: try makeInstalledBase(model: .core), backend: backend)
+        let preferences = await service.decodingPreferences
+
+        await service.updateSettings(language: "fr", computeMode: "cpuAndNeuralEngine", decodingPreferences: preferences)
+        try await service.loadModel(named: ExpressModel.core.modelID)
+        await service.updateSettings(language: "auto", computeMode: "cpuAndNeuralEngine", decodingPreferences: preferences)
+
+        for _ in 0..<50 where await backend.languages.count < 2 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let languages = await backend.languages
+        XCTAssertEqual(languages, ["fr", "auto"])
     }
 
     func testExpressNeverReplacesTheWhisperSelection() {
@@ -720,6 +745,7 @@ private actor FakeExpressBackend: ExpressBackend {
     private let text: String
     private(set) var sampleCounts: [Int] = []
     private(set) var wordBoostTerms: [WordBoostTerm] = []
+    private(set) var languages: [String] = []
     private(set) var preparedSampleCounts: [Int] = []
     private(set) var discardCount = 0
 
@@ -735,6 +761,10 @@ private actor FakeExpressBackend: ExpressBackend {
     func setWordBoost(_ terms: [WordBoostTerm]) async -> Int {
         wordBoostTerms = terms
         return terms.count
+    }
+
+    func setLanguage(_ language: String) async {
+        languages.append(language)
     }
 
     func prepareWordBoost(_ audioPrefix: [Float]) async {

@@ -289,14 +289,22 @@ struct DownloadStepView: View {
         }
     }
 
-    /// Express: the selected Express model (Mini unless Express Pro was
-    /// chosen in Settings). Choosing it downloads that model and the Word
-    /// Boost model, loads them and turns Express on; the Whisper model stays
-    /// the fallback.
+    /// Express: the selected Express model (Core by default). Choosing it
+    /// downloads that model and the Word Boost model, loads them and turns
+    /// Express on; the Whisper model stays the fallback.
     private func expressCard(_ express: ExpressController) -> some View {
         let model = express.model
         let size = ByteCountFormatter.string(fromByteCount: ExpressModelStore.totalBytes(for: model), countStyle: .file)
-        let languages = model == .mini ? "English only" : "English and 24 more European languages"
+        let languages: String = switch model {
+        case .mini: "English only"
+        case .core: "14 global languages + Auto Detect"
+        case .pro: "English and 24 more European languages"
+        }
+        let unsupportedDetail: String = switch model {
+        case .mini: "English only. Set dictation to English to use it."
+        case .core: "Express Core doesn't cover this language. Choose one of its languages or Auto Detect."
+        case .pro: "Express Fluid doesn't cover this language. Choose one of its languages to use it."
+        }
         return engineCard(
             icon: "bolt.fill",
             title: model.productName,
@@ -304,9 +312,7 @@ struct DownloadStepView: View {
             subtitle: "\(model.displayName) + Word Boost",
             detail: expressSupportsLanguage
                 ? "Fastest dictation, best with names. \(languages), \(size)."
-                : (model == .mini
-                    ? "English only. Set dictation to English to use it."
-                    : "Express Pro doesn't cover this language. Choose one of its languages to use it."),
+                : unsupportedDetail,
             isSelected: isExpressSelected,
             actionTitle: expressActionTitle(express),
             isActionDisabled: isAnyDownloadRunning
@@ -411,13 +417,21 @@ struct DownloadStepView: View {
                 .tint(Color.Orttaai.accent)
 
             HStack {
-                Text(isDownloadingExpress ? "Downloading Express models..." : "Preparing Express...")
+                Text(isDownloadingExpress
+                     ? (progress < 0.005 ? "Connecting to download Express models..." : "Downloading Express models...")
+                     : "Preparing Express...")
                     .font(.Orttaai.secondary)
                     .foregroundStyle(Color.Orttaai.textSecondary)
                 Spacer()
                 Text("\(Int((max(0, min(progress, 1)) * 100).rounded()))%")
                     .font(.Orttaai.mono)
                     .foregroundStyle(Color.Orttaai.accent)
+                if isDownloadingExpress {
+                    Button("Cancel") {
+                        express.cancelDownload()
+                    }
+                    .buttonStyle(OrttaaiButtonStyle(.ghost, size: .small))
+                }
             }
 
             Text(isDownloadingExpress

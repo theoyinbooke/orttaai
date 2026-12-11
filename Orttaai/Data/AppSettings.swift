@@ -26,6 +26,8 @@ enum TranscriptionModelSelectionPolicy {
 
 /// The engines Text Polish can run on (the `polishEngine` setting).
 enum PolishEngineChoice: String, CaseIterable, Sendable {
+    /// OrttaKey Polish Pro v3 (291 MB, 32k vocab, `[Words:]` hints), built in on this Mac's GPU.
+    case polishProV3
     /// S1-mini by Superwhisper, built in, on this Mac's GPU.
     case s1Mini
     /// A model on the Ollama or LM Studio server.
@@ -126,7 +128,12 @@ final class AppSettings: ObservableObject {
             }
             defaults.removeObject(forKey: "appleIntelligencePolishEnabled")
         }
-        for key in Self.retiredKeys {
+        // Only remove retired keys that actually exist. On macOS 27,
+        // `removeObject(forKey:)` posts `UserDefaults.didChangeNotification`
+        // even for missing keys, which can trigger an infinite SwiftUI
+        // re-render loop if `AppSettings()` is constructed inside a view
+        // hierarchy observing `@AppStorage`.
+        for key in Self.retiredKeys where defaults.object(forKey: key) != nil {
             defaults.removeObject(forKey: key)
         }
         let recoveryVersionKey = "dictationReliabilityRecoveryVersion"
@@ -176,13 +183,13 @@ final class AppSettings: ObservableObject {
 
     @AppStorage("selectedModelId") var selectedModelId: String = "openai_whisper-small"
     @AppStorage("activeModelId") var activeModelId: String = ""
-    /// Dictate with Express (Fluid Speech Mini or Pro) instead of the
-    /// selected Whisper model, which stays selected as the fallback. Per Mac:
-    /// the model package is downloaded on each Mac separately.
+    /// Dictate with Express (Cohere Transcribe 2.0 Nano or Fluid Speech)
+    /// instead of the selected Whisper model, which stays selected as the
+    /// fallback. Per Mac: the model package is downloaded on each Mac separately.
     @AppStorage("expressEngineEnabled") var expressEngineEnabled: Bool = false
-    /// Which Express model runs: `ExpressModel.rawValue`, Mini by default.
+    /// Which Express model runs: `ExpressModel.rawValue`, Core by default.
     /// Per Mac, like the switch above.
-    @AppStorage("expressModel") var expressModelRaw: String = ExpressModel.mini.rawValue
+    @AppStorage("expressModel") var expressModelRaw: String = ExpressModel.defaultModel.rawValue
     /// Express checks Personal Memory dictionary words against the audio.
     @AppStorage("expressWordBoostEnabled") var expressWordBoostEnabled: Bool = true
     /// Express decodes each stretch of speech at the speaker's pauses while
@@ -277,9 +284,10 @@ final class AppSettings: ObservableObject {
     @AppStorage("localLLMPolishEnabled") var localLLMPolishEnabled: Bool = false
     @AppStorage("localLLMEndpoint") var localLLMEndpoint: String = "http://127.0.0.1:11434"
     @AppStorage("localLLMPolishModel") var localLLMPolishModel: String = "gemma4:e2b"
-    /// Which model Text Polish uses: "s1Mini" (S1-mini by Superwhisper,
-    /// built in) or "localLLM" (the local LLM server's model below).
-    @AppStorage("polishEngine") var polishEngine: String = "s1Mini"
+    /// Which model Text Polish uses: "polishProV3" (OrttaKey Polish Pro v3,
+    /// built in), "s1Mini" (S1-mini by Superwhisper, built in), "localLLM"
+    /// (the local LLM server's model below), or "appleIntelligence".
+    @AppStorage("polishEngine") var polishEngine: String = "polishProV3"
     @AppStorage("localLLMPolishTimeoutMs") var localLLMPolishTimeoutMs: Int = 3_000
     @AppStorage("localLLMPolishMaxChars") var localLLMPolishMaxChars: Int = 400
     @AppStorage("localLLMInsightsEnabled") var localLLMInsightsEnabled: Bool = false
@@ -385,13 +393,14 @@ final class AppSettings: ObservableObject {
     }
 
     var expressModel: ExpressModel {
-        get { ExpressModel(rawValue: expressModelRaw) ?? .mini }
+        get { ExpressModel(rawValue: expressModelRaw) ?? .defaultModel }
         set { expressModelRaw = newValue.rawValue }
     }
 
     /// Express runs only when it is on, this Mac supports it, and dictation is
-    /// in a language the chosen model knows (English for Mini, 25 languages
-    /// for Pro); anything else dictates with the selected Whisper model.
+    /// in a language the chosen model knows (English for Lite, 14 global
+    /// languages + Auto Detect for Core, 25 European languages for Fluid);
+    /// anything else dictates with the selected Whisper model.
     var isExpressEngineActive: Bool {
         expressEngineEnabled
             && ExpressEngine.isSupported
@@ -508,19 +517,25 @@ final class AppSettings: ObservableObject {
     }
 
     /// The engine Text Polish runs on. Apple Intelligence falls back to
-    /// S1-mini when the Mac can't run it right now (turned off in System
-    /// Settings, or the model is still downloading), so Polish keeps working.
+    /// OrttaKey Polish Pro v3 when the Mac can't run it right now (turned off
+    /// in System Settings, or the model is still downloading), so Polish keeps
+    /// working.
     var polishEngineChoice: PolishEngineChoice {
         switch PolishEngineChoice(rawValue: polishEngine) {
+        case .polishProV3, nil: return .polishProV3
+        case .s1Mini: return .s1Mini
         case .localLLM: return .localLLM
         case .appleIntelligence:
-            return AppleIntelligencePolishProcessor.isModelAvailable ? .appleIntelligence : .s1Mini
-        case .s1Mini, nil: return .s1Mini
+            return AppleIntelligencePolishProcessor.isModelAvailable ? .appleIntelligence : .polishProV3
         }
     }
 
+    /// Text Polish runs OrttaKey Polish Pro v3 in-process.
+    var usesPolishProV3: Bool { polishEngineChoice == .polishProV3 }
     /// Text Polish runs S1-mini in-process.
     var usesS1MiniPolish: Bool { polishEngineChoice == .s1Mini }
+    /// Text Polish runs one of the built-in in-process GGUF polish models.
+    var usesBuiltInPolish: Bool { polishEngineChoice == .polishProV3 || polishEngineChoice == .s1Mini }
     /// Text Polish runs on the Ollama / LM Studio server.
     var usesLocalLLMPolish: Bool { polishEngineChoice == .localLLM }
     /// Text Polish runs on Apple's on-device model.

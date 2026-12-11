@@ -945,4 +945,19 @@ final class DatabaseManagerTests: XCTestCase {
         XCTAssertTrue(defaults.bool(forKey: CloudSyncService.syncEnabledKey))
         XCTAssertEqual(defaults.double(forKey: CloudProfileSnapshot.modifiedAtKey), modifiedAt.timeIntervalSince1970)
     }
+
+    func testSharedFileDatabaseUsesDatabasePoolInWALMode() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orttaai-pool-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let dbURL = tempDir.appendingPathComponent("orttaai.db")
+        let manager = try DatabaseManager(sharedFileAt: dbURL)
+        XCTAssertTrue(manager.dbQueue is DatabasePool, "File-backed DatabaseManager should use DatabasePool for concurrent WAL reads")
+        let journalMode = try manager.dbQueue.read { db in
+            try String.fetchOne(db, sql: "PRAGMA journal_mode")
+        }
+        XCTAssertEqual(journalMode?.lowercased(), "wal")
+    }
 }

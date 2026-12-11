@@ -39,8 +39,17 @@ extension EditCommandProcessing {
 /// contract; the prompt and sanitizer are mirrored 1:1 by
 /// `gauntlet/edit_eval.py` — change them together.
 final class EditCommandProcessor: EditCommandProcessing {
+    typealias BuiltInEditHandler = @Sendable (
+        _ selection: String,
+        _ instruction: String,
+        _ wordHints: [String],
+        _ timeoutMs: Int
+    ) async -> BuiltInEditResult
+
     private let settings: AppSettings
     private let injectedClient: (any LocalLLMServing)?
+    private let wordHintsProvider: (() -> [String])?
+    private let builtInEditHandler: BuiltInEditHandler?
     private let circuitBreaker = LLMCircuitBreaker()
     /// Whether the breaker last tripped because no model answered at all, as
     /// opposed to a slow or bad answer. Only the first means "unavailable".
@@ -59,10 +68,22 @@ final class EditCommandProcessor: EditCommandProcessing {
     /// counting that against the edit made the first edit fail.
     static let modelLoadAllowanceMs = 14_000
 
-    init(settings: AppSettings, llmClient: (any LocalLLMServing)? = nil, now: @escaping () -> Date = Date.init) {
+    init(
+        settings: AppSettings,
+        llmClient: (any LocalLLMServing)? = nil,
+        wordHintsProvider: (() -> [String])? = nil,
+        builtInEditHandler: BuiltInEditHandler? = nil,
+        now: @escaping () -> Date = Date.init
+    ) {
         self.settings = settings
         self.injectedClient = llmClient
+        self.wordHintsProvider = wordHintsProvider
+        self.builtInEditHandler = builtInEditHandler
         self.now = now
+    }
+
+    private var usesBuiltInPolishProV3: Bool {
+        settings.usesPolishProV3 && (builtInEditHandler != nil || injectedClient == nil)
     }
 
     /// Resolved per request so switching providers takes effect immediately.
@@ -91,6 +112,12 @@ final class EditCommandProcessor: EditCommandProcessing {
     }
 
     func warmIfIdle() {
+        if usesBuiltInPolishProV3 {
+            Task { @MainActor in
+                S1MiniPolishController.shared.warmUpIfInstalled(.polishProV3)
+            }
+            return
+        }
         let model = settings.normalizedLocalLLMPolishModel
         guard !model.isEmpty, warmTask == nil else { return }
         let key = modelKey(model)
@@ -139,6 +166,14 @@ final class EditCommandProcessor: EditCommandProcessing {
         }
         guard normalizedSelection.count <= AppSettings.editCommandMaxChars else {
             return .failed(reason: "Selection too long to edit")
+        }
+
+        if usesBuiltInPolishProV3 {
+            return await performBuiltInPolishProV3Edit(
+                originalSelection: selection,
+                normalizedSelection: normalizedSelection,
+                normalizedInstruction: normalizedInstruction
+            )
         }
 
         let model = settings.normalizedLocalLLMPolishModel
@@ -220,6 +255,53 @@ final class EditCommandProcessor: EditCommandProcessing {
                 lastTripWasUnreachable = false
                 await circuitBreaker.recordFailure()
             }
+            return .failed(reason: "Couldn't apply the edit")
+        }
+    }
+
+    private func performBuiltInPolishProV3Edit(
+        originalSelection: String,
+        normalizedSelection: String,
+        normalizedInstruction: String
+    ) async -> EditCommandOutcome {
+        let startedAt = Date()
+        let hints = wordHintsProvider?() ?? []
+        let timeoutMs = AppSettings.editCommandTimeoutMs
+        let result: BuiltInEditResult
+        if let builtInEditHandler {
+            result = await builtInEditHandler(normalizedSelection, normalizedInstruction, hints, timeoutMs)
+        } else {
+            result = await S1MiniPolishController.shared.editWithPolishProV3(
+                selection: normalizedSelection,
+                request: normalizedInstruction,
+                wordHints: hints,
+                timeoutMs: timeoutMs
+            )
+        }
+        let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1_000)
+        switch result {
+        case .edited(let rawResponse):
+            guard let editedText = Self.sanitizeEditOutput(
+                rawResponse,
+                selection: normalizedSelection,
+                instruction: normalizedInstruction
+            ) else {
+                Logger.ai.debug("Built-in Polish Pro v3 edit rejected by sanitizer [elapsedMs=\(elapsedMs)]")
+                return .failed(reason: "Couldn't apply the edit")
+            }
+            guard editedText != normalizedSelection else {
+                Logger.ai.debug("Built-in Polish Pro v3 edit returned no changes [elapsedMs=\(elapsedMs)]")
+                return .unchanged
+            }
+            Logger.ai.debug("Built-in Polish Pro v3 edit applied [elapsedMs=\(elapsedMs)]")
+            return .edited(text: Self.keepingOuterWhitespace(of: originalSelection, around: editedText))
+        case .notInstalled:
+            return .unavailable(reason: "Download OrttaKey Polish Pro v3 in Settings › Model")
+        case .timedOut:
+            Logger.ai.debug("Built-in Polish Pro v3 edit timed out [elapsedMs=\(elapsedMs)]")
+            return .failed(reason: "Couldn't apply the edit")
+        case .failed(let reason):
+            Logger.ai.debug("Built-in Polish Pro v3 edit failed [elapsedMs=\(elapsedMs)]: \(reason)")
             return .failed(reason: "Couldn't apply the edit")
         }
     }

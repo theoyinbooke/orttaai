@@ -66,7 +66,7 @@ struct ModelSettingsView: View {
     @AppStorage("localLLMEndpoint") private var localLLMEndpoint = "http://127.0.0.1:11434"
     @AppStorage("lmStudioEndpoint") private var lmStudioEndpoint = "http://127.0.0.1:1234"
     @AppStorage("localLLMPolishModel") private var localLLMPolishModel = "gemma4:e2b"
-    @AppStorage("polishEngine") private var polishEngine = "s1Mini"
+    @AppStorage("polishEngine") private var polishEngine = "polishProV3"
     @AppStorage("localLLMPolishTimeoutMs") private var localLLMPolishTimeoutMs = 3_000
     @AppStorage("localLLMPolishMaxChars") private var localLLMPolishMaxChars = 400
     @AppStorage("localLLMInsightsEnabled") private var localLLMInsightsEnabled = false
@@ -869,25 +869,31 @@ struct ModelSettingsView: View {
                     if !AppleIntelligencePolishProcessor.isModelAvailable {
                         SettingsNotice(
                             kind: .warning,
-                            message: "Apple Intelligence isn't available on this Mac right now, so Polish uses S1-mini. Turn it on in System Settings › Apple Intelligence & Siri."
+                            message: "Apple Intelligence isn't available on this Mac right now, so Polish uses OrttaKey Polish Pro v3. Turn it on in System Settings › Apple Intelligence & Siri."
                         )
                         SettingsDivider()
-                        S1MiniPolishRow(controller: S1MiniPolishController.shared)
+                        S1MiniPolishRow(controller: S1MiniPolishController.shared, model: .polishProV3)
                     }
+                } else if polishEngine == PolishEngineChoice.polishProV3.rawValue {
+                    S1MiniPolishRow(controller: S1MiniPolishController.shared, model: .polishProV3)
                 } else {
-                    S1MiniPolishRow(controller: S1MiniPolishController.shared)
+                    S1MiniPolishRow(controller: S1MiniPolishController.shared, model: .s1Mini)
                 }
 
-                // S1-mini and Apple Intelligence can't edit, so voice editing
-                // still needs a model on the local LLM server.
+                // OrttaKey Polish Pro v3 handles voice edits in-process; S1-mini
+                // and Apple Intelligence still need a model on the local LLM server.
                 if editCommandsEnabled {
                     SettingsDivider()
 
-                    SettingsRow(
-                        title: "Voice Editing Model",
-                        info: "Voice editing uses this model on \(providerKind.displayName). The polish engine only polishes."
-                    ) {
-                        polishModelDropdown
+                    if polishEngine == PolishEngineChoice.polishProV3.rawValue {
+                        SettingsFootnote("Voice editing also runs on OrttaKey Polish Pro v3 on this Mac — no local LLM server needed.")
+                    } else {
+                        SettingsRow(
+                            title: "Voice Editing Model",
+                            info: "Voice editing uses this model on \(providerKind.displayName). The polish engine only polishes."
+                        ) {
+                            polishModelDropdown
+                        }
                     }
                 }
             }
@@ -917,6 +923,7 @@ struct ModelSettingsView: View {
     /// listed while chosen so the choice is visible if it becomes unavailable.
     private var polishEngineOptions: [OrttaaiDropdown<String>.Option] {
         var options: [OrttaaiDropdown<String>.Option] = [
+            .init(PolishEngineChoice.polishProV3.rawValue, "OrttaKey Polish Pro v3 (built in)"),
             .init(PolishEngineChoice.s1Mini.rawValue, "S1-mini (built in)"),
             .init(PolishEngineChoice.localLLM.rawValue, "Local LLM server"),
         ]
@@ -928,7 +935,7 @@ struct ModelSettingsView: View {
     }
 
     private var polishEngineInfo: String {
-        var info = "S1-mini is built in and runs on this Mac's GPU. The local LLM server uses the model you pick below."
+        var info = "OrttaKey Polish Pro v3 (291 MB) and S1-mini (484 MB) are built in and run on this Mac's GPU. The local LLM server uses the model you pick below."
         if AppleIntelligencePolishProcessor.isModelAvailable {
             info += " Apple Intelligence uses Apple's on-device model."
         }

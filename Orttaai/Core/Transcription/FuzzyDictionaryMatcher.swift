@@ -24,7 +24,7 @@ nonisolated enum EnglishLexicon {
 
     /// Words under three letters are not in the file.
     private static let shortWords: Set<String> = [
-        "a", "i", "am", "an", "as", "at", "be", "by", "do", "go", "he", "hi", "if", "in", "is", "it",
+        "a", "ai", "i", "am", "an", "as", "at", "be", "by", "do", "go", "he", "hi", "if", "in", "is", "it",
         "me", "my", "no", "of", "oh", "ok", "on", "or", "so", "to", "up", "us", "we"
     ]
 

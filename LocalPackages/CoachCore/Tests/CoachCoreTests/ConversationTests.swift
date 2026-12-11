@@ -144,4 +144,52 @@ struct ConversationTests {
         #expect(stream.feed("That’s fair—let’s ship it. [agreed]") == ["That’s fair—let’s ship it."])
         #expect(stream.finish("That’s fair—let’s ship it. [agreed]") == "[agreed]")
     }
+
+    @Test func turnDetectorRespectsSileroSpeechVerdictOverFanNoise() {
+        var detector = TurnDetector(pause: 0.6, patience: 6, calibration: 0.2, onset: 0.1)
+        var events: [TurnDetector.Event] = []
+        var time = 0.0
+        // Silero reports speech even with low RMS level.
+        for _ in 0..<4 {
+            let e = detector.feed(level: 0.02, at: time, speechDetected: true)
+            if e != .none { events.append(e) }
+            time += 0.1
+        }
+        #expect(events == [.started])
+        // Fan noise keeps RMS loud, but Silero reports silence -> ends cleanly after pause.
+        for _ in 0..<10 {
+            let e = detector.feed(level: 0.5, at: time, speechDetected: false)
+            if e != .none { events.append(e) }
+            time += 0.1
+        }
+        #expect(events == [.started, .ended])
+    }
+
+    @Test func judgeBatchPromptAndParserHandlePartialResultsSafely() {
+        let ids = ["task-first", "context", "missing"]
+        let schema = CoachJudgePrompt.batchSchema(ids: ids)
+        #expect(schema.contains("\"task-first\""))
+        #expect(schema.contains("\"context\""))
+
+        let reply = #"{"task-first":{"answer":"yes","confidence":0.92},"context":{"answer":"partly","confidence":1.4},"missing":{"answer":"invalid"}}"#
+        let parsed = CoachJudgePrompt.parseBatch(reply, ids: ids)
+        #expect(parsed.count == 2)
+        #expect(parsed["task-first"]?.answer == .yes)
+        #expect(parsed["task-first"]?.confidence == 0.92)
+        #expect(parsed["context"]?.answer == .partly)
+        #expect(parsed["context"]?.confidence == 1.0)
+        #expect(parsed["missing"] == nil)
+    }
+
+    @Test func customSceneAndAxisSkillMappingWork() {
+        let scene = CoachScene.custom(situation: "Tell the client our launch moves from Friday to Monday")
+        #expect(scene.partnerName == "Jordan")
+        #expect(scene.goal == "Tell the client our launch moves from Friday to Monday")
+        #expect(scene.goalQuestion.contains("Friday to Monday"))
+
+        let finishSkill = CoachTrack.skill(for: .question(.finishLine), mode: .ai)
+        #expect(finishSkill.check == .judged(.finishLine))
+        let fillerSkill = CoachTrack.skill(for: .measure(.fillers), mode: .people)
+        #expect(fillerSkill.check == .counted(.measure(.fillers)))
+    }
 }

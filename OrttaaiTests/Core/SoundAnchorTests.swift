@@ -1,4 +1,5 @@
 import CoreML
+import ExpressAudio
 import Foundation
 import XCTest
 @testable import Orttaai
@@ -413,8 +414,13 @@ final class SoundAnchorMacTests: XCTestCase {
         let store = SoundAnchorStore.shared
         store.setSoundIsListening(false)
         XCTAssertTrue(!store.decidesBySound(source: "email", target: "Eimailar"))
+        XCTAssertTrue(!store.decidesBySound(source: "Auto AI", target: "Orttaai"))
         store.setSoundIsListening(true)
         XCTAssertTrue(store.decidesBySound(source: "email", target: "Eimailar"))
+        XCTAssertTrue(store.decidesBySound(source: "Auto AI", target: "Orttaai"))
+        XCTAssertTrue(store.decidesBySound(source: "a bit", target: "Arhbit"))
+        XCTAssertTrue(!store.decidesBySound(source: "Ascent Task", target: "AscentTask"))
+        XCTAssertTrue(!store.decidesBySound(source: "charge gpt", target: "ChatGpt"))
         XCTAssertTrue(!store.decidesBySound(source: "Tematope", target: "Temitope"))
         XCTAssertTrue(!store.decidesBySound(source: "email", target: "Email"))
         store.setSoundIsListening(false)
@@ -563,5 +569,42 @@ final class SoundAnchorMacTests: XCTestCase {
         let settings = AppSettings()
         let wrapped = S1MiniPolishProcessor(baseProcessor: StubBase(), settings: settings)
         XCTAssertEqual((wrapped as VocabularyBiasProviding).vocabularyBiasTerms(), ["Orttaai", "Eimailar"])
+    }
+
+    func testFastCtcLogProbsMatchesFluidAudioOnInstalledANEModel() async throws {
+        guard #available(macOS 15, *) else { return }
+        let ctcDir = URL(fileURLWithPath: "/Volumes/MyExtSSD/Huggingface/models/FluidInference/parakeet-ctc-110m-coreml")
+        guard FileManager.default.fileExists(atPath: ctcDir.appendingPathComponent("AudioEncoder.mlmodelc").path) else {
+            throw XCTSkip("parakeet-ctc-110m-coreml not installed on this machine")
+        }
+        let models = try await CtcModels.loadDirect(from: ctcDir)
+        let blankID = models.vocabulary.count
+        let spotter = CtcKeywordSpotter(models: models, blankId: blankID)
+        // 3 seconds of deterministic speech-like harmonic audio at 16 kHz.
+        let samples = (0..<48_000).map { i -> Float in
+            let t = Float(i) / 16_000.0
+            return 0.15 * sinf(2 * .pi * 220 * t) + 0.08 * sinf(2 * .pi * 660 * t)
+        }
+        let emptyVocab = CustomVocabularyContext(terms: [])
+        let reference = try await spotter.spotKeywordsWithLogProbs(
+            audioSamples: samples,
+            customVocabulary: emptyVocab,
+            minScore: nil
+        )
+        let fast = try await FastCtcLogProbs.compute(
+            for: samples[...],
+            models: models,
+            blankID: blankID
+        )
+        XCTAssertEqual(fast.logProbs.count, reference.logProbs.count)
+        XCTAssertEqual(fast.frameDuration, reference.frameDuration, accuracy: 1e-9)
+        var maxAbsDiff: Float = 0
+        for (fRow, rRow) in zip(fast.logProbs, reference.logProbs) {
+            XCTAssertEqual(fRow.count, rRow.count)
+            for (f, r) in zip(fRow, rRow) {
+                maxAbsDiff = max(maxAbsDiff, abs(f - r))
+            }
+        }
+        XCTAssertLessThan(maxAbsDiff, 1e-3, "FastCtcLogProbs diverged from FluidAudio ANE reference by \(maxAbsDiff)")
     }
 }

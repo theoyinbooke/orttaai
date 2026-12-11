@@ -41,7 +41,7 @@ struct CoachSceneView: View {
                         .foregroundStyle(CoachStyle.ink)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 520)
-                    Button("Back to Studio") { center.endScene() }
+                    Button("Back to Practice") { center.endScene() }
                         .buttonStyle(CoachPrimaryButtonStyle())
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

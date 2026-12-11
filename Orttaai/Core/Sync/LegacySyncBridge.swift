@@ -27,11 +27,11 @@ nonisolated final class LegacySyncBridge: @unchecked Sendable {
     private static let fullScanInterval: TimeInterval = 24 * 60 * 60
 
     private let database: CKDatabase
-    private let dbQueue: DatabaseQueue
+    private let dbQueue: any DatabaseWriter
     private let store: MacSyncStore
     private let logger = Logger(subsystem: "com.orttaai.sync", category: "legacy")
 
-    init(database: CKDatabase, dbQueue: DatabaseQueue, store: MacSyncStore) {
+    init(database: CKDatabase, dbQueue: any DatabaseWriter, store: MacSyncStore) {
         self.database = database
         self.dbQueue = dbQueue
         self.store = store

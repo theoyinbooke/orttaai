@@ -36,7 +36,7 @@ struct CoachMonthView: View {
                     }
                     .buttonStyle(CoachSecondaryButtonStyle())
                 }
-                Button("Proof", action: onBack)
+                Button("Overview", action: onBack)
                     .buttonStyle(CoachSecondaryButtonStyle())
             }
         } content: {

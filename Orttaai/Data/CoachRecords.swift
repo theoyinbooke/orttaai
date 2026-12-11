@@ -143,9 +143,21 @@ nonisolated extension DatabaseManager {
         }
     }
 
-    /// Every counted dictation, oldest first, with its app.
-    func fetchCoachInputs() throws -> [CoachInput] {
+    /// Counted dictations, oldest first, with their app, optionally bounded by
+    /// creation time (`createdAt >= since` and `createdAt < before`).
+    func fetchCoachInputs(since: Date? = nil, before: Date? = nil) throws -> [CoachInput] {
         try dbQueue.read { db in
+            var clauses: [String] = []
+            var arguments: [DatabaseValueConvertible] = []
+            if let since {
+                clauses.append("t.createdAt >= ?")
+                arguments.append(since)
+            }
+            if let before {
+                clauses.append("t.createdAt < ?")
+                arguments.append(before)
+            }
+            let whereClause = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")
             let rows = try Row.fetchAll(
                 db,
                 sql: """
@@ -154,8 +166,10 @@ nonisolated extension DatabaseManager {
                        m.repeats, m.polishChangeRatio, m.rawKnown
                 FROM coach_metric m
                 JOIN transcription t ON t.id = m.transcriptionId
+                \(whereClause)
                 ORDER BY t.createdAt ASC
-                """
+                """,
+                arguments: StatementArguments(arguments)
             )
             return rows.map { row in
                 let lengths: String = row["sentenceLengths"] ?? ""
@@ -176,6 +190,21 @@ nonisolated extension DatabaseManager {
                     )
                 )
             }
+        }
+    }
+
+    /// Earliest counted dictation timestamp, used when a report reads a
+    /// date-bounded slice of `coach_metric` rows.
+    func fetchFirstCoachInputDate() throws -> Date? {
+        try dbQueue.read { db in
+            try Date.fetchOne(
+                db,
+                sql: """
+                SELECT MIN(t.createdAt)
+                FROM coach_metric m
+                JOIN transcription t ON t.id = m.transcriptionId
+                """
+            )
         }
     }
 

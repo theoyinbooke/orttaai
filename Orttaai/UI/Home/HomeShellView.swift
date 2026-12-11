@@ -27,14 +27,21 @@ struct HomeShellView: View {
                 .navigationSplitViewColumnWidth(min: 180, ideal: 210, max: 240)
                 // The sidebar stays dark in both looks; only the pages go light.
                 .environment(\.colorScheme, .dark)
-                .background(Color.orttaai(light: "1C1C1E", dark: "1C1C1E"), ignoresSafeAreaEdges: .all)
+                .background(CoachStyle.rail, ignoresSafeAreaEdges: .all)
+                .overlay(alignment: .trailing) {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.06))
+                        .frame(width: 1)
+                        .ignoresSafeArea()
+                }
             } detail: {
                 HStack(spacing: 0) {
-                    // Coach draws its own rail.
-                    if columnVisibility == .detailOnly, navigation.selectedSection != .coach {
-                        SectionRail(navigation: navigation, look: .app) { setSidebarCollapsed(false) }
-                            .environment(\.colorScheme, .dark)
-                            .transition(.move(edge: .leading).combined(with: .opacity))
+                    if columnVisibility == .detailOnly {
+                        SectionRail(navigation: navigation, look: navigation.selectedSection == .coach ? .coach : .app) {
+                            setSidebarCollapsed(false)
+                        }
+                        .environment(\.colorScheme, .dark)
+                        .transition(.move(edge: .leading).combined(with: .opacity))
                     }
                     content(compactOverview: compactOverview)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -66,15 +73,23 @@ struct HomeShellView: View {
         .background(Color.Orttaai.bgPrimary)
         .onAppear {
             requestSyncIfShowingHome()
-            if navigation.selectedSection == .coach || sidebarCollapsed { columnVisibility = .detailOnly }
+            if navigation.selectedSection == .coach || sidebarCollapsed {
+                columnVisibility = .detailOnly
+            }
         }
         .onChange(of: navigation.selectedSection) { oldValue, newValue in
             guard oldValue != newValue else { return }
-            // Coach brings its own slim rail; the sidebar steps aside.
+            // Coach collapses into the slim rail by default (still expandable
+            // on demand via the rail or toolbar button); leaving Coach
+            // restores the user's saved sidebar state.
             if newValue == .coach {
-                columnVisibility = .detailOnly
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    columnVisibility = .detailOnly
+                }
             } else if oldValue == .coach {
-                columnVisibility = sidebarCollapsed ? .detailOnly : .all
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    columnVisibility = sidebarCollapsed ? .detailOnly : .all
+                }
             }
             if newValue == .overview {
                 requestSyncIfShowingHome()
@@ -83,7 +98,9 @@ struct HomeShellView: View {
     }
 
     private func setSidebarCollapsed(_ collapsed: Bool) {
-        sidebarCollapsed = collapsed
+        if navigation.selectedSection != .coach || !collapsed {
+            sidebarCollapsed = collapsed
+        }
         withAnimation(.easeInOut(duration: 0.2)) {
             columnVisibility = collapsed ? .detailOnly : .all
         }
@@ -118,7 +135,7 @@ struct HomeShellView: View {
         case .milestones:
             MilestonesView(shareSubject: $navigation.milestoneShareSubject)
         case .coach:
-            CoachShellView(navigation: navigation)
+            CoachShellView()
         case .settings:
             HomeSettingsWorkspaceView()
         case .model:
@@ -155,7 +172,7 @@ private struct HomeSidebarView: View {
             sidebarHeader
 
             ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     sectionHeader("Workspace")
                     ForEach(workspaceSections) { section in
                         HomeSidebarRow(
@@ -178,56 +195,57 @@ private struct HomeSidebarView: View {
                         }
                     }
                 }
-                .padding(.horizontal, Spacing.sm)
+                .padding(.horizontal, 10)
                 .padding(.top, Spacing.xs)
+                .padding(.bottom, Spacing.sm)
             }
 
-            Divider()
+            Rectangle()
+                .fill(Color.white.opacity(0.06))
+                .frame(height: 1)
 
-            AppUpdateSidebarButton(updates: appUpdates)
-                .padding(.horizontal, Spacing.sm)
-                .padding(.top, Spacing.md)
-                .animation(.easeOut(duration: 0.2), value: appUpdates.phase == .idle)
+            VStack(spacing: 6) {
+                AppUpdateSidebarButton(updates: appUpdates)
+                    .animation(.easeOut(duration: 0.2), value: appUpdates.phase == .idle)
 
-            Button {
-                onRunSetup()
-            } label: {
-                Label("Run Setup", systemImage: "slider.horizontal.3")
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                HomeSidebarFooterButton(
+                    title: "Run Setup",
+                    icon: "slider.horizontal.3",
+                    help: "Run setup again",
+                    action: onRunSetup
+                )
             }
-            .buttonStyle(.borderless)
-            .controlSize(.large)
-            .padding(.horizontal, Spacing.lg)
-            .padding(.vertical, Spacing.md)
-            .help("Run setup again")
+            .padding(.horizontal, 10)
+            .padding(.vertical, 10)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func sectionHeader(_ title: String) -> some View {
-        Text(title)
-            .font(.Orttaai.caption)
-            .foregroundStyle(Color.Orttaai.textTertiary)
-            .padding(.horizontal, Spacing.sm)
-            .padding(.bottom, 2)
+        Text(title.uppercased())
+            .font(.system(size: 10.5, weight: .semibold))
+            .tracking(0.8)
+            .foregroundStyle(Color.white.opacity(0.36))
+            .padding(.horizontal, 10)
+            .padding(.bottom, 3)
             .accessibilityAddTraits(.isHeader)
     }
 
     private var sidebarHeader: some View {
-        HStack(spacing: Spacing.sm) {
+        HStack(spacing: 10) {
             OrttaaiBrandMark()
-                .frame(width: 23, height: 20)
-                .frame(width: 34, height: 34)
+                .frame(width: 24, height: 20)
+                .frame(width: 30, height: 30)
 
             Text("Orttaai")
-                .font(.Orttaai.bodyMedium)
-                .foregroundStyle(Color.Orttaai.textPrimary)
+                .font(.system(size: 14.5, weight: .semibold))
+                .foregroundStyle(Color(hex: "F4F1EC"))
                 .lineLimit(1)
 
             Spacer(minLength: 0)
         }
         .padding(.top, WorkspaceLayout.sidebarHeaderTopPadding)
-        .padding(.horizontal, Spacing.lg)
+        .padding(.horizontal, 16)
         .padding(.bottom, Spacing.sm)
     }
 }
@@ -248,22 +266,34 @@ private struct HomeSidebarRow: View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: section.icon)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(isSelected ? Color.Orttaai.accent : Color.Orttaai.textSecondary)
-                    .frame(width: 18)
+                    .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(iconColor)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(iconTileBackground)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(
+                                isSelected ? Color.Orttaai.accent.opacity(0.28) : .clear,
+                                lineWidth: 0.75
+                            )
+                    )
 
                 Text(section.title)
-                    .font(.Orttaai.bodyMedium)
-                    .foregroundStyle(Color.Orttaai.textPrimary)
+                    .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(labelColor)
                     .lineLimit(1)
 
                 if let tag {
                     Text(tag)
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(Color.Orttaai.accent)
                         .padding(.horizontal, 6)
                         .frame(height: 16)
-                        .overlay(Capsule().stroke(Color.Orttaai.accent.opacity(0.5), lineWidth: 1))
+                        .background(Capsule().fill(Color.Orttaai.accent.opacity(0.14)))
+                        .overlay(Capsule().stroke(Color.Orttaai.accent.opacity(0.35), lineWidth: 1))
                 }
 
                 Spacer(minLength: 0)
@@ -272,36 +302,96 @@ private struct HomeSidebarRow: View {
                     Text("\(count)")
                         .font(.system(size: 11, weight: .bold))
                         .monospacedDigit()
-                        .foregroundStyle(Color.Orttaai.bgPrimary)
+                        .foregroundStyle(Color(hex: "1B1917"))
                         .padding(.horizontal, 6)
                         .frame(minWidth: 18, minHeight: 18)
                         .background(Capsule().fill(Color.Orttaai.accent))
                         .accessibilityLabel("\(count) suggestions waiting")
                 }
             }
-            .padding(.vertical, 6)
-            .padding(.horizontal, Spacing.sm)
+            .padding(.vertical, 4)
+            .padding(.horizontal, 6)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
                     .fill(rowBackground)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? Color.Orttaai.accent.opacity(0.18) : .clear,
+                        lineWidth: 1
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
+        .animation(.easeOut(duration: 0.14), value: isSelected)
+        .animation(.easeOut(duration: 0.12), value: isHovering)
         .accessibilityLabel(tag.map { "\(section.title), \($0)" } ?? section.title)
         .accessibilityIdentifier("Sidebar-\(section.title)")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    private var rowBackground: Color {
-        if isSelected {
-            return Color.Orttaai.accentSubtle
-        }
-        if isHovering {
-            return Color.Orttaai.bgTertiary.opacity(0.5)
-        }
+    private var iconColor: Color {
+        if isSelected { return Color.Orttaai.accent }
+        if isHovering { return Color(hex: "ECE8E2") }
+        return Color(hex: "8F8B86")
+    }
+
+    private var labelColor: Color {
+        if isSelected { return Color(hex: "F4F1EC") }
+        if isHovering { return Color(hex: "ECE8E2") }
+        return Color(hex: "B5B0A9")
+    }
+
+    private var iconTileBackground: Color {
+        if isSelected { return Color.Orttaai.accent.opacity(0.18) }
+        if isHovering { return Color.white.opacity(0.06) }
         return .clear
+    }
+
+    private var rowBackground: Color {
+        if isSelected { return Color.Orttaai.accent.opacity(0.08) }
+        if isHovering { return Color.white.opacity(0.05) }
+        return .clear
+    }
+}
+
+private struct HomeSidebarFooterButton: View {
+    let title: String
+    let icon: String
+    let help: String
+    let action: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(isHovering ? Color(hex: "ECE8E2") : Color(hex: "8F8B86"))
+                    .frame(width: 28, height: 28)
+
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(isHovering ? Color(hex: "F4F1EC") : Color(hex: "A29E99"))
+                    .lineLimit(1)
+
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 3)
+            .padding(.horizontal, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(isHovering ? Color.white.opacity(0.05) : .clear)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: isHovering)
+        .help(help)
     }
 }
 

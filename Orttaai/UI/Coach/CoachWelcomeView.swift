@@ -284,7 +284,7 @@ struct CoachWelcomeView: View {
                     .font(CoachStyle.display(46))
                     .foregroundStyle(CoachStyle.ink)
                 Spacer()
-                Text("Change these any time in Cast › Models.")
+                Text("Change these any time in Coaches & models.")
                     .font(.system(size: 15))
                     .foregroundStyle(Color.orttaai(light: "4A4642", dark: "C9C5BF"))
             }

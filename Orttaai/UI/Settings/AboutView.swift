@@ -32,13 +32,18 @@ struct AboutView: View {
     private let acknowledgments: [AboutCredit] = [
         AboutCredit(name: "WhisperKit", detail: "On-device speech recognition", systemImage: "waveform"),
         AboutCredit(
+            name: ExpressModel.core.attribution,
+            detail: "Express Core speech model, Apache 2.0, bucketed ANE Core ML conversion",
+            systemImage: "bolt"
+        ),
+        AboutCredit(
             name: ExpressModel.mini.attribution,
-            detail: "Express speech model, CC BY 4.0, built on NVIDIA Parakeet TDT 0.6B v3",
+            detail: "Express Lite speech model, CC BY 4.0, built on NVIDIA Parakeet TDT 0.6B v3",
             systemImage: "bolt"
         ),
         AboutCredit(
             name: ExpressModel.pro.attribution,
-            detail: "Express Pro speech model, CC BY 4.0, built on NVIDIA Parakeet TDT 0.6B v3 and Moondream Parakeet Ultra",
+            detail: "Express Fluid speech model, CC BY 4.0, built on NVIDIA Parakeet TDT 0.6B v3 and Moondream Parakeet Ultra",
             systemImage: "bolt"
         ),
         AboutCredit(
@@ -48,11 +53,16 @@ struct AboutView: View {
         ),
         AboutCredit(name: "FluidAudio", detail: "Runs Fluid Speech Mini and Pro and Coach's voices on this Mac, Apache 2.0", systemImage: "cpu"),
         AboutCredit(
+            name: "OrttaKey Polish Pro v3",
+            detail: "Text Polish model (Qwen3 0.6B 28L, 32k vocab, Apache 2.0), hosted on Hugging Face",
+            systemImage: "text.alignleft"
+        ),
+        AboutCredit(
             name: "S1-mini",
             detail: "Text Polish model by Superwhisper, Apache 2.0, built on Qwen3 0.6B by Alibaba Cloud",
             systemImage: "text.alignleft"
         ),
-        AboutCredit(name: "llama.cpp", detail: "Runs S1-mini on this Mac, MIT License", systemImage: "cpu"),
+        AboutCredit(name: "llama.cpp", detail: "Runs built-in Polish models on this Mac, MIT License", systemImage: "cpu"),
         AboutCredit(
             name: "Pocket TTS",
             detail: "Ola's natural voice in Coach, by Kyutai, CC BY 4.0, Core ML conversion by FluidInference",

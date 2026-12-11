@@ -8,12 +8,72 @@ import CoachCore
 import Combine
 import SwiftUI
 
+/// Unified Coach settings sheet (Voice & style + Local models), keeping
+/// setup controls 1 click away without occupying a primary tab.
+struct CoachSettingsSheet: View {
+    enum Tab: String, CaseIterable, Identifiable {
+        case style
+        case models
+        var id: String { rawValue }
+        var title: String { self == .style ? "Voice & style" : "Models" }
+    }
+
+    let snapshot: CoachSnapshot
+    @Environment(\.dismiss) private var dismiss
+    @State private var tab: Tab = .style
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 14) {
+                HStack(spacing: 4) {
+                    ForEach(Tab.allCases) { item in
+                        let on = item == tab
+                        Button {
+                            tab = item
+                        } label: {
+                            Text(item.title)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(on ? Color.orttaai(light: "FFFFFF", dark: "1B1917") : CoachStyle.ink2)
+                                .padding(.horizontal, 14)
+                                .frame(height: 32)
+                                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(on ? Color.Orttaai.accent : .clear))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(4)
+                .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(CoachStyle.surfaceRaised))
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .buttonStyle(CoachSecondaryButtonStyle(compact: true))
+            }
+            .padding(.horizontal, 28)
+            .padding(.top, 20)
+            .padding(.bottom, 12)
+            Divider().overlay(CoachStyle.line)
+            if tab == .style {
+                CoachCastView(snapshot: snapshot, onOpenModels: { tab = .models })
+            } else {
+                CoachModelsView(onBack: { tab = .style })
+            }
+        }
+        .frame(width: 820, height: 680)
+        .background(CoachStyle.ground)
+        .preferredColorScheme(.dark)
+    }
+}
+
 struct CoachCastView: View {
     let snapshot: CoachSnapshot
+    var onOpenModels: (() -> Void)? = nil
     @State private var seat: CoachMode = .ai
     @State private var showingModels = false
     /// Read so the cards redraw when a coach is chosen.
     @AppStorage(CoachPreferences.personasKey) private var personasJSON = ""
+    @AppStorage(CoachPreferences.readAloudKey) private var readAloud = false
+    @ObservedObject private var naturalVoice = CoachNaturalVoice.shared
 
     var body: some View {
         if showingModels {
@@ -26,9 +86,51 @@ struct CoachCastView: View {
     private var cast: some View {
         _ = personasJSON
         let setup = CoachModels.current()
-        return CoachPage(eyebrow: "Cast", title: "Your coaches") {
-            CoachInfoButton(title: "Your coaches", text: "Coaches change the words, never the score. Pick a seat, then the coach for it.")
+        return CoachPage(eyebrow: "Voice & style", title: "Your coaches") {
+            CoachInfoButton(title: "Your coaches", text: "Coaches change the tone of your notes, never the score. Pick a way of talking, then choose the coach for it.")
         } content: {
+            VStack(spacing: 0) {
+                HStack {
+                    SettingsLabel(title: "Read notes aloud", info: "Speaks your coach's note automatically after each rep using Natural Voices when installed, or your Mac's built-in voice.")
+                    Spacer()
+                    OrttaaiSwitch(title: "Read notes aloud", isOn: $readAloud)
+                }
+                .frame(minHeight: 44)
+                Divider().overlay(CoachStyle.line)
+                HStack(spacing: 12) {
+                    SettingsLabel(
+                        title: "Natural voices",
+                        info: "On-device neural voices for live scenes and coach feedback (\(naturalVoice.downloadSize) one-time download)."
+                    )
+                    Spacer()
+                    switch naturalVoice.state {
+                    case .notInstalled:
+                        Button("Download · \(naturalVoice.downloadSize)") { Task { await naturalVoice.install() } }
+                            .buttonStyle(CoachSecondaryButtonStyle(compact: true))
+                    case .downloading(let fraction):
+                        ProgressView(value: fraction).frame(width: 110)
+                        Text("\(Int((fraction * 100).rounded()))%")
+                            .font(.system(size: 13))
+                            .foregroundStyle(CoachStyle.ink2)
+                    case .ready:
+                        Text("Ready")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(CoachStyle.gain)
+                        Button("Remove") { naturalVoice.remove() }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(CoachStyle.ink3)
+                    case .failed(let message):
+                        Text("Didn't work").font(.system(size: 13)).foregroundStyle(CoachStyle.warmInk).help(message)
+                        Button("Try again") { Task { await naturalVoice.install() } }
+                            .buttonStyle(CoachSecondaryButtonStyle(compact: true))
+                    }
+                }
+                .frame(minHeight: 48)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 6)
+            .coachSurface()
             HStack(spacing: 14) {
                 ForEach(CoachMode.shaped) { mode in
                     seatButton(mode)
@@ -47,10 +149,16 @@ struct CoachCastView: View {
                 modelLabel("Judge", setup.judgeModel)
                 modelLabel("Server", setup.provider.displayName)
                 Spacer()
-                Button("Change models") { showingModels = true }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Color.Orttaai.accent)
+                Button("Change models") {
+                    if let onOpenModels {
+                        onOpenModels()
+                    } else {
+                        showingModels = true
+                    }
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Color.Orttaai.accent)
             }
             .padding(.horizontal, 20)
             .frame(height: 52)
@@ -170,6 +278,7 @@ struct CoachModelsView: View {
     @State private var comparing: String?
     @State private var comparison: [CoachModelComparison] = []
     @State private var comparedQuestion: CoachQuestion?
+    @State private var showAdvancedModels = false
     @ObservedObject private var center = CoachCenter.shared
     @ObservedObject private var naturalVoice = CoachNaturalVoice.shared
     /// Read so grades redraw as soon as one is saved.
@@ -229,11 +338,9 @@ struct CoachModelsView: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 6)
             .coachSurface()
-            judgeCheckCard
-            compareCard
             VStack(spacing: 0) {
                 HStack {
-                    SettingsLabel(title: "Read the note aloud", info: "Uses the Mac's own voice, on this Mac, after each rep.")
+                    SettingsLabel(title: "Read the note aloud", info: "Uses Natural Voices when installed, or your Mac's built-in voice, after each rep.")
                     Spacer()
                     OrttaaiSwitch(title: "Read the note aloud", isOn: $readAloud)
                 }
@@ -252,6 +359,19 @@ struct CoachModelsView: View {
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 6)
+            .coachSurface()
+            DisclosureGroup(isExpanded: $showAdvancedModels) {
+                VStack(spacing: 14) {
+                    judgeCheckCard
+                    compareCard
+                }
+                .padding(.top, 12)
+            } label: {
+                Text("Advanced: Judge calibration & model comparison")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(CoachStyle.ink2)
+            }
+            .padding(18)
             .coachSurface()
         }
         .task {

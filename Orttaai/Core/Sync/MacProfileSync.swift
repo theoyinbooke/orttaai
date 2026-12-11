@@ -41,7 +41,7 @@ nonisolated enum MacProfileSync {
     /// Records local settings, tone and chats that changed since they were
     /// last recorded. Returns the records that now need sending.
     @MainActor
-    static func recordLocalChanges(dbQueue: DatabaseQueue, defaults: UserDefaults = .standard) throws -> [SyncRecordID] {
+    static func recordLocalChanges(dbQueue: any DatabaseWriter, defaults: UserDefaults = .standard) throws -> [SyncRecordID] {
         let values = CloudProfileSnapshot.capturedValues(defaults: defaults)
         let tone = defaults.data(forKey: toneKey)
         let chats = chatPayloads(from: defaults.data(forKey: chatsKey))
@@ -113,7 +113,7 @@ nonisolated enum MacProfileSync {
 
     /// Applies the synced settings, tone profile and chats to this Mac.
     @MainActor
-    static func applyRemote(dbQueue: DatabaseQueue, defaults: UserDefaults = .standard) {
+    static func applyRemote(dbQueue: any DatabaseWriter, defaults: UserDefaults = .standard) {
         do {
             let (preferences, tone, chats, hasChatRecords) = try dbQueue.read { db in
                 (

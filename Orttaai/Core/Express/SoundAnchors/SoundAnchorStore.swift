@@ -78,9 +78,11 @@ nonisolated final class SoundAnchorStore: @unchecked Sendable {
     }
 
     /// A dictionary pair the sound decides rather than the text: only while
-    /// the sound can (Express with Word Boost), and only from one everyday
-    /// English word to another word ("email" -> Eimailar). Pairs from a
-    /// misheard non-word ("Tematope" -> Temitope) stay text rules.
+    /// the sound can (Express with Word Boost), and only from one or two
+    /// everyday English words to another word ("email" -> Eimailar,
+    /// "a bit" -> Arhbit, "Auto AI" -> Orttaai). Pairs from a misheard
+    /// non-word ("Tematope" -> Temitope) or pure spacing/casing joins
+    /// ("Ascent Task" -> AscentTask) stay text rules.
     func decidesBySound(source: String, target: String) -> Bool {
         lock.lock()
         let listening = soundIsListening
@@ -90,8 +92,9 @@ nonisolated final class SoundAnchorStore: @unchecked Sendable {
 
     static func isEverydayWordPair(source: String, target: String) -> Bool {
         let words = SoundContrast.key(source)
-        guard words.count == 1, EnglishLexicon.isAvailable, EnglishLexicon.isRealWord(words[0]) else { return false }
-        return SoundAnchorJudge.letters(target) != words[0]
+        guard (1...2).contains(words.count), EnglishLexicon.isAvailable,
+              words.allSatisfy(EnglishLexicon.isRealWord) else { return false }
+        return SoundAnchorJudge.letters(target) != words.joined()
     }
 
     /// The anchors for a dictation with `terms` in the dictionary: the taught

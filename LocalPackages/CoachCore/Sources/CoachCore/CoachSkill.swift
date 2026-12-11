@@ -47,6 +47,22 @@ public enum CoachTrack: String, CaseIterable, Codable, Sendable, Identifiable {
 
     public var skills: [CoachSkill] { CoachSkill.all.filter { $0.track == self } }
 
+    /// Maps any voice-shape axis to the most relevant concrete skill to practise.
+    public static func skill(for axis: CoachAxis, mode: CoachMode?) -> CoachSkill {
+        switch axis {
+        case .question(let question):
+            if let direct = CoachSkill.all.first(where: { $0.check == .judged(question) }) {
+                return direct
+            }
+            return CoachTrack.track(for: mode ?? .ai).skills[0]
+        case .measure(let measure):
+            if let direct = CoachSkill.all.first(where: { $0.check == .counted(.measure(measure)) }) {
+                return direct
+            }
+            return CoachTrack.delivery.skills[0]
+        }
+    }
+
     /// The checks every rep in the track is scored on.
     public var checks: [CoachCheck] {
         switch self {

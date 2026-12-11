@@ -21,11 +21,11 @@ nonisolated struct SyncDeviceInfo: Sendable {
 }
 
 nonisolated final class MacSyncStore: SyncStore, @unchecked Sendable {
-    let dbQueue: DatabaseQueue
+    let dbQueue: any DatabaseWriter
     private let device: SyncDeviceInfo
     private let logger = Logger(subsystem: "com.orttaai.sync", category: "store")
 
-    init(dbQueue: DatabaseQueue, device: SyncDeviceInfo) {
+    init(dbQueue: any DatabaseWriter, device: SyncDeviceInfo) {
         self.dbQueue = dbQueue
         self.device = device
     }

@@ -8,6 +8,7 @@
 // The contract is docs/orttaai-link-protocol.md.
 
 import Foundation
+import Network
 import Observation
 import OrttaaiLink
 import OrttaaiSyncCore
@@ -37,15 +38,32 @@ final class LinkController {
     let computerName = LinkMacNames.computerName
     /// The Link a Device window is open: it renews the code itself, and an
     /// expired code isn't a reason to stop.
-    var isLinkWindowOpen = false
+    var isLinkWindowOpen = false {
+        didSet {
+            if !isLinkWindowOpen, let current = session {
+                scheduleSessionExpiry(for: current)
+            }
+        }
+    }
 
     var isRunning: Bool { if case .running = state { true } else { false } }
 
     @ObservationIgnored private var server: LinkServer?
     @ObservationIgnored private var host: MacLinkHost?
     @ObservationIgnored private let bonjour = LinkBonjourAdvertiser()
-    @ObservationIgnored private var timer: Task<Void, Never>?
+    @ObservationIgnored private var pathMonitor: NWPathMonitor?
+    @ObservationIgnored private let pathMonitorQueue = DispatchQueue(label: "com.orttaai.link.pathMonitor", qos: .utility)
+    @ObservationIgnored private var networkRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var sessionExpiryTask: Task<Void, Never>?
+    private struct AdvertisedState: Equatable {
+        let port: Int
+        let host: String
+        let addresses: [String]
+        let linking: Bool
+    }
+
     @ObservationIgnored private var totalsTask: Task<Void, Never>?
+    @ObservationIgnored private var lastAdvertisedState: AdvertisedState?
     @ObservationIgnored private let logger = Logger(subsystem: "com.orttaai.link", category: "controller")
 
     static var supportDirectory: URL {
@@ -89,7 +107,7 @@ final class LinkController {
             ArchiveSyncController.shared.onArchiveChanged = { [weak self] in self?.archiveChanged() }
             state = .running(port: await server.port ?? LinkProtocol.defaultPort)
             await refreshNetwork()
-            startTimer()
+            startNetworkMonitor()
         } catch {
             logger.error("Orttaai Link couldn't start: \(error.localizedDescription, privacy: .public)")
             state = .failed("Orttaai couldn't open its Link port: \(error.localizedDescription)")
@@ -97,8 +115,10 @@ final class LinkController {
     }
 
     func stop() async {
-        timer?.cancel()
-        timer = nil
+        stopNetworkMonitor()
+        sessionExpiryTask?.cancel()
+        sessionExpiryTask = nil
+        lastAdvertisedState = nil
         await server?.stop()
         server = nil
         host = nil
@@ -113,15 +133,20 @@ final class LinkController {
     /// Opens a 5-minute linking session: a code to type on a PC, a QR code
     /// for a phone.
     func openLinking() async {
+        sessionExpiryTask?.cancel()
+        sessionExpiryTask = nil
         await start()
         guard let server else { return }
         let opened = await server.desk.open()
         session = opened
+        scheduleSessionExpiry(for: opened)
         await refreshNetwork()
         linkingURL = await server.linkingURL(for: opened, hosts: linkHosts)
     }
 
     func closeLinking() async {
+        sessionExpiryTask?.cancel()
+        sessionExpiryTask = nil
         await server?.desk.close()
         session = nil
         linkingURL = nil
@@ -145,8 +170,11 @@ final class LinkController {
         devices = list.sorted { $0.linkedAt < $1.linkedAt }
         // A device just linked with the code: the session is used up.
         if newlyLinked, session != nil {
+            sessionExpiryTask?.cancel()
+            sessionExpiryTask = nil
             session = nil
             linkingURL = nil
+            Task { await advertise() }
         }
         refreshTotals()
     }
@@ -186,20 +214,64 @@ final class LinkController {
         addresses + [LinkMacNames.localHostName].compactMap { $0 }
     }
 
-    private func startTimer() {
-        timer?.cancel()
-        timer = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(15))
-                await self?.tick()
+    /// Event-driven network change monitoring (Wi-Fi, Ethernet, Tailscale utun)
+    /// replacing the idle 15-second polling loop.
+    private func startNetworkMonitor() {
+        stopNetworkMonitor()
+        let monitor = NWPathMonitor()
+        let isInitialPath = OSAllocatedUnfairLock(initialState: true)
+        monitor.pathUpdateHandler = { [weak self] _ in
+            let skip = isInitialPath.withLock { initial -> Bool in
+                if initial {
+                    initial = false
+                    return true
+                }
+                return false
             }
+            guard !skip else { return }
+            Task { @MainActor [weak self] in
+                self?.scheduleNetworkRefresh()
+            }
+        }
+        monitor.start(queue: pathMonitorQueue)
+        pathMonitor = monitor
+    }
+
+    private func stopNetworkMonitor() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        networkRefreshTask?.cancel()
+        networkRefreshTask = nil
+    }
+
+    private func scheduleNetworkRefresh() {
+        networkRefreshTask?.cancel()
+        networkRefreshTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled, let self, self.isRunning else { return }
+            await self.refreshNetwork()
         }
     }
 
-    /// Every 15 seconds: addresses, Tailscale, the linking timer, Bonjour.
-    private func tick() async {
-        if let session, session.expires < .now, !isLinkWindowOpen { await closeLinking() }
-        await refreshNetwork()
+    /// One-shot timer that closes an unattended linking session when it
+    /// expires, re-checking wall-clock time across Mac sleep or NTP adjustments.
+    private func scheduleSessionExpiry(for opened: LinkingSession) {
+        sessionExpiryTask?.cancel()
+        let targetCode = opened.code
+        sessionExpiryTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self, let current = self.session, current.code == targetCode else { return }
+                let remaining = current.expires.timeIntervalSinceNow
+                if remaining > 0 {
+                    try? await Task.sleep(for: .seconds(remaining + 0.25))
+                    continue
+                }
+                if !self.isLinkWindowOpen {
+                    await self.closeLinking()
+                }
+                return
+            }
+        }
     }
 
     private func refreshNetwork() async {
@@ -214,10 +286,18 @@ final class LinkController {
 
     private func advertise() async {
         guard let server, let port = await server.port else {
+            lastAdvertisedState = nil
             bonjour.stop()
             return
         }
-        let record = await server.bonjourRecord(host: LinkMacNames.localHostName ?? "", addresses: addresses, linking: session != nil)
+        let host = LinkMacNames.localHostName ?? ""
+        let linking = session != nil
+        let nextState = AdvertisedState(port: port, host: host, addresses: addresses, linking: linking)
+        if lastAdvertisedState == nextState {
+            return
+        }
+        let record = await server.bonjourRecord(host: host, addresses: addresses, linking: linking)
         bonjour.advertise(name: computerName, port: port, record: record)
+        lastAdvertisedState = nextState
     }
 }

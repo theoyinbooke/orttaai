@@ -394,6 +394,7 @@ actor TranscriptionService: Transcribing {
         whisperKit = nil
         loadedModelIDValue = model.modelID
         modelStorageAccess = access
+        await backend.setLanguage(language)
         wordBoostTermCount = await backend.setWordBoost(wordBoostTerms)
         appliedSoundAnchorKey = nil
         await syncSoundAnchors(to: backend, terms: wordBoostTerms)
@@ -1177,6 +1178,9 @@ actor TranscriptionService: Transcribing {
         // window padding, so a 1s buffer never reached the encoder or decoder
         // and the first real dictation paid the Core ML cold-start cost.
         Logger.transcription.info("Warming up model with 2s silence")
+        if let expressBackend {
+            await expressBackend.warmUp()
+        }
         let silentSamples = [Float](repeating: 0, count: 2 * Self.transcriptionSampleRate)
 
         do {
@@ -1199,6 +1203,9 @@ actor TranscriptionService: Transcribing {
         self.language = language
         self.computeModeSetting = computeMode
         self.decodingPreferences = decodingPreferences.clamped()
+        if let expressBackend {
+            Task { await expressBackend.setLanguage(language) }
+        }
     }
 
     /// Installs the vocabulary-bias term snapshot for subsequent decodes.

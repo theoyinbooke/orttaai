@@ -91,6 +91,7 @@ nonisolated enum CoachMonthReportBuilder {
         scores: [CoachQuestion: [Int64: Double]],
         overrides: [String: CoachAppRule],
         quotes: ([Int64]) -> [Int64: CoachQuote],
+        firstInputDate: Date? = nil,
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> CoachMonthReport {
@@ -169,7 +170,7 @@ nonisolated enum CoachMonthReportBuilder {
         }
         let found = momentID.map { quotes([$0]) } ?? [:]
 
-        let firstDictation = inputs.map(\.createdAt).min()
+        let firstDictation = firstInputDate ?? inputs.map(\.createdAt).min()
         let firstRep = reps.map(\.createdAt).min()
         let first = [firstDictation, firstRep].compactMap { $0 }.min()
 

@@ -9,84 +9,86 @@ import SwiftUI
 
 struct CoachStudioView: View {
     let snapshot: CoachSnapshot
+    var onOpenSettings: () -> Void = {}
     @ObservedObject private var center = CoachCenter.shared
+    @State private var customSituation = ""
+    @State private var selectedTrack: CoachTrack?
+    @State private var repKind: CoachRepKind = .drill
+    @State private var redoCandidates: [CoachCenter.RedoCandidate] = []
+
+    private var track: CoachTrack { selectedTrack ?? snapshot.todaysSkill.track }
 
     var body: some View {
-        CoachPage(eyebrow: "Studio", title: "Practise") {
-            EmptyView()
+        CoachPage(eyebrow: "Practice", title: "Scenes & drills") {
+            Button(action: onOpenSettings) {
+                Label("Coaches & models", systemImage: "slider.horizontal.3")
+            }
+            .buttonStyle(CoachSecondaryButtonStyle())
         } content: {
-            // Compact, so today's rep, every scene and every track fit in the
-            // window without scrolling.
-            todaysRep
-            section("Scenes") {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 12)], spacing: 12) {
+            section("Live voice scenes", subtitle: "Rehearse a real conversation or pick a preset partner") {
+                customSceneBar
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 270), spacing: 12)], spacing: 12) {
                     ForEach(CoachScene.all) { scene in
                         sceneTile(scene)
                     }
                 }
             }
-            section("Where each track left off") {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 250), spacing: 12)], spacing: 12) {
-                    ForEach(CoachTrack.allCases) { track in
-                        trackTile(track)
+            if !redoCandidates.isEmpty {
+                section("Redo your recent dictations", subtitle: "Real moments from your workday, said cleaner") {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 270), spacing: 12)], spacing: 12) {
+                        ForEach(redoCandidates) { candidate in
+                            redoTile(candidate)
+                        }
                     }
                 }
             }
+            skillsSection
+        }
+        .task(id: snapshot.dictations) {
+            redoCandidates = await center.recentRedoCandidates(limit: 3)
         }
     }
 
-    private func section(_ title: String, @ViewBuilder content: () -> some View) -> some View {
+    private func section(_ title: String, subtitle: String? = nil, @ViewBuilder content: () -> some View) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(title)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(CoachStyle.ink)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(CoachStyle.ink)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(CoachStyle.label)
+                        .foregroundStyle(CoachStyle.ink3)
+                }
+            }
             content()
         }
     }
 
-    private var todaysRep: some View {
-        let skill = snapshot.todaysSkill
-        let persona = CoachPreferences.persona(for: skill.track.mode ?? snapshot.busiestMode)
-        return HStack(alignment: .center, spacing: 18) {
-            CoachPersonaGlyph(persona: persona, size: 48)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    CoachEyebrow(text: "Today's rep")
-                    Text("· \(skill.track.title) · \(snapshot.todaysKind.title)")
-                        .font(CoachStyle.label)
-                        .foregroundStyle(Color.orttaai(light: "6B5532", dark: "C9B79B"))
-                        .lineLimit(1)
-                }
-                HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    Text(skill.title)
-                        .font(CoachStyle.display(24))
-                        .foregroundStyle(CoachStyle.ink)
-                        .layoutPriority(1)
-                    Text(skill.why)
-                        .font(.system(size: 14))
-                        .foregroundStyle(CoachStyle.ink2)
-                        .lineLimit(2)
-                }
-            }
-            Spacer(minLength: 12)
-            HStack(spacing: 10) {
-                Button {
-                    Task { await center.beginRep(skill, kind: snapshot.todaysKind, spoken: true) }
-                } label: {
-                    Label("Speak it", systemImage: "mic")
-                }
-                .buttonStyle(CoachPrimaryButtonStyle())
-                if !skill.speakOnly {
-                    Button("Type it") {
-                        Task { await center.beginRep(skill, kind: snapshot.todaysKind, spoken: false) }
-                    }
-                    .buttonStyle(CoachSecondaryButtonStyle())
-                }
-            }
+    private var customSceneBar: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "waveform.circle.fill")
+                .font(.system(size: 26))
+                .foregroundStyle(Color.Orttaai.accent)
+            TextField("Rehearse anything — e.g. \"Push back on adding scope before Friday\"…", text: $customSituation)
+                .textFieldStyle(.plain)
+                .font(.system(size: 15))
+                .foregroundStyle(CoachStyle.ink)
+                .onSubmit { launchCustomScene() }
+            Button("Rehearse") { launchCustomScene() }
+                .buttonStyle(CoachPrimaryButtonStyle(compact: true))
+                .disabled(customSituation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 16)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
         .coachSurface(CoachStyle.warm, border: CoachStyle.warmBorder)
+    }
+
+    private func launchCustomScene() {
+        let trimmed = customSituation.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        customSituation = ""
+        center.beginCustomScene(situation: trimmed, track: track)
     }
 
     /// Every scene card is the same size: one line each for the title, the
@@ -94,7 +96,6 @@ struct CoachStudioView: View {
     private func sceneTile(_ scene: CoachScene) -> some View {
         let role = scene.partnerRole.prefix(1).lowercased() + scene.partnerRole.dropFirst()
         let partner = "\(scene.partnerName), \(role)"
-        // The card shows who they are; how they are is in the tooltip.
         let shortPartner = "\(scene.partnerName), \(role.split(separator: ",").first.map(String.init) ?? role)"
         return Button {
             center.beginScene(scene)
@@ -136,45 +137,157 @@ struct CoachStudioView: View {
         .accessibilityLabel("Scene: \(scene.title), with \(partner). Goal: \(scene.goal)")
     }
 
-    private func trackTile(_ track: CoachTrack) -> some View {
-        let skill = snapshot.currentSkill(in: track)
-        let progress = snapshot.progress(skill)
-        return VStack(alignment: .leading, spacing: 6) {
-            Text(track.title)
-                .font(.system(size: 12))
-                .foregroundStyle(CoachStyle.ink3)
-            Text(skill.title)
-                .font(.system(size: 15, weight: .semibold))
+    private func redoTile(_ candidate: CoachCenter.RedoCandidate) -> some View {
+        let when = candidate.quote.createdAt.formatted(.relative(presentation: .named))
+        let meta = candidate.quote.appName.map { "\($0) · \(when)" } ?? when
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(meta)
+                    .font(.system(size: 12))
+                    .foregroundStyle(CoachStyle.ink3)
+                Spacer()
+                Text(candidate.reason)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(CoachStyle.warmInk)
+                    .lineLimit(1)
+            }
+            Text("“\(candidate.quote.text)”")
+                .font(.system(size: 14))
                 .foregroundStyle(CoachStyle.ink)
-                .lineLimit(1)
-                .help(skill.title)
-            HStack(spacing: 6) {
-                ForEach(0..<CoachScore.repsToMaster, id: \.self) { index in
-                    Circle()
-                        .fill(index < progress.strongReps ? Color.Orttaai.accent : CoachStyle.wash(0.12))
-                        .frame(width: 7, height: 7)
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            HStack {
+                Text(candidate.skill.title)
+                    .font(.system(size: 12))
+                    .foregroundStyle(CoachStyle.ink3)
+                Spacer()
+                Button {
+                    center.beginRedo(candidate.skill, source: candidate.quote, spoken: true)
+                } label: {
+                    Label("Redo", systemImage: "arrow.counterclockwise")
                 }
-                if let usual = progress.usual {
-                    Text("usual \(String(format: "%.1f", usual))")
-                        .font(.system(size: 12))
+                .buttonStyle(CoachSecondaryButtonStyle(compact: true))
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, minHeight: 144, alignment: .topLeading)
+        .coachSurface()
+    }
+
+    private var skillsSection: some View {
+        let current = snapshot.currentSkill(in: track)
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Focused skills")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(CoachStyle.ink)
+                    Text("Pick any skill for a 60-second rep — speak or switch to typing inside.")
+                        .font(CoachStyle.label)
                         .foregroundStyle(CoachStyle.ink3)
                 }
                 Spacer(minLength: 8)
-                Button("Speak") { Task { await center.beginRep(skill, kind: .drill, spoken: true) } }
-                    .buttonStyle(CoachSecondaryButtonStyle(compact: true))
-                if !skill.speakOnly {
-                    Button("Type") { Task { await center.beginRep(skill, kind: .drill, spoken: false) } }
-                        .buttonStyle(CoachSecondaryButtonStyle(compact: true))
+                HStack(spacing: 4) {
+                    ForEach(CoachRepKind.practice, id: \.self) { kind in
+                        let on = repKind == kind
+                        Button {
+                            repKind = kind
+                        } label: {
+                            Text(kind.title)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(on ? Color.orttaai(light: "FFFFFF", dark: "1B1917") : CoachStyle.ink2)
+                                .padding(.horizontal, 10)
+                                .frame(height: 28)
+                                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(on ? Color.Orttaai.accent : .clear))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(3)
+                .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(CoachStyle.surfaceRaised))
+            }
+            HStack(spacing: 8) {
+                ForEach(CoachTrack.allCases) { item in
+                    let on = item == track
+                    let mastered = snapshot.masteredCount(in: item)
+                    Button {
+                        selectedTrack = item
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(item.title)
+                                .font(.system(size: 13, weight: .semibold))
+                            if mastered > 0 {
+                                Text("\(mastered)/\(item.skills.count)")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(on ? Color.orttaai(light: "FFFFFF", dark: "1B1917").opacity(0.8) : CoachStyle.ink3)
+                            }
+                        }
+                        .foregroundStyle(on ? Color.orttaai(light: "FFFFFF", dark: "1B1917") : CoachStyle.ink2)
+                        .padding(.horizontal, 14)
+                        .frame(height: 34)
+                        .background(Capsule().fill(on ? Color.Orttaai.accent : CoachStyle.surface))
+                        .overlay(Capsule().stroke(on ? .clear : CoachStyle.line, lineWidth: 1))
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-            .padding(.top, 4)
+            VStack(spacing: 8) {
+                ForEach(track.skills) { skill in
+                    skillRow(skill, isRecommended: skill == current)
+                }
+            }
         }
-        .padding(.horizontal, 16)
+    }
+
+    private func skillRow(_ skill: CoachSkill, isRecommended: Bool) -> some View {
+        let progress = snapshot.progress(skill)
+        let due = progress.reviewDue(now: snapshot.builtAt)
+        return HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text(skill.title)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(CoachStyle.ink)
+                    if isRecommended {
+                        CoachTag(text: "Up next", color: CoachStyle.warmInk)
+                    } else if due {
+                        CoachTag(text: "Review", color: CoachStyle.warmInk)
+                    } else if progress.mastered {
+                        CoachTag(text: "Mastered", color: CoachStyle.gain)
+                    }
+                }
+                Text(skill.why)
+                    .font(CoachStyle.label)
+                    .foregroundStyle(CoachStyle.ink3)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 10)
+            HStack(spacing: 5) {
+                ForEach(0..<CoachScore.repsToMaster, id: \.self) { idx in
+                    Circle()
+                        .fill(idx < progress.strongReps ? Color.Orttaai.accent : CoachStyle.wash(0.12))
+                        .frame(width: 8, height: 8)
+                }
+            }
+            .accessibilityLabel("\(min(progress.strongReps, CoachScore.repsToMaster)) of \(CoachScore.repsToMaster) strong reps")
+            if isRecommended {
+                Button("Start") {
+                    Task { await center.beginRep(skill, kind: repKind, spoken: true) }
+                }
+                .buttonStyle(CoachPrimaryButtonStyle(compact: true))
+            } else {
+                Button("Start") {
+                    Task { await center.beginRep(skill, kind: repKind, spoken: true) }
+                }
+                .buttonStyle(CoachSecondaryButtonStyle(compact: true))
+            }
+        }
+        .padding(.horizontal, 18)
         .padding(.vertical, 14)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
-        .coachSurface()
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(track.title): \(skill.title), \(progress.strongReps) of \(CoachScore.repsToMaster) strong reps")
+        .coachSurface(isRecommended ? CoachStyle.warm : CoachStyle.surface, border: isRecommended ? CoachStyle.warmBorder : CoachStyle.line)
     }
 }
 
@@ -254,7 +367,7 @@ struct CoachSessionView: View {
                     .overlay(Circle().stroke(CoachStyle.wash(0.14), lineWidth: 1))
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Leave the studio")
+            .accessibilityLabel("Leave practice")
             Spacer()
             Text("\(session.plan.skill.title) · \(session.plan.kind.title)")
                 .font(.system(size: 14))

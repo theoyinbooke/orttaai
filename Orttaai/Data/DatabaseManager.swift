@@ -17,8 +17,9 @@ struct DictationLatencyTelemetry: Sendable {
 
 final class DatabaseManager {
     /// Shared with the sync store (MacSyncStore), which must write through
-    /// the same queue so History and Home observe its changes.
-    let dbQueue: DatabaseQueue
+    /// the same writer so History and Home observe its changes. File-backed
+    /// databases use `DatabasePool` for concurrent WAL reads while writes run.
+    let dbQueue: any DatabaseWriter
     private let databaseURL: URL?
     private let backupDirectoryURL: URL?
     nonisolated private static let maxInsightSnapshots = 60
@@ -26,24 +27,27 @@ final class DatabaseManager {
     nonisolated private static let maxDailyCloudSyncBackups = 30
     nonisolated private static let databaseFileName = "orttaai.db"
 
-    nonisolated convenience init(dbQueue: DatabaseQueue) throws {
+    nonisolated convenience init(dbQueue: any DatabaseWriter) throws {
         try self.init(dbQueue: dbQueue, databaseURL: nil, backupDirectoryURL: nil)
     }
 
     nonisolated init(
-        dbQueue: DatabaseQueue,
+        dbQueue: any DatabaseWriter,
         databaseURL: URL?,
-        backupDirectoryURL: URL? = nil
+        backupDirectoryURL: URL? = nil,
+        skipMigration: Bool = false
     ) throws {
         self.dbQueue = dbQueue
         self.databaseURL = databaseURL
         self.backupDirectoryURL = backupDirectoryURL
-        try Self.backupBeforePendingMigrations(dbQueue: dbQueue, databaseURL: databaseURL, backupDirectoryURL: backupDirectoryURL, migrator: migrator)
-        try migrator.migrate(dbQueue)
-        if let databaseURL {
-            Logger.database.info("Database initialized at \(databaseURL.path, privacy: .public)")
-        } else {
-            Logger.database.info("Database initialized")
+        if !skipMigration {
+            try Self.backupBeforePendingMigrations(dbQueue: dbQueue, databaseURL: databaseURL, backupDirectoryURL: backupDirectoryURL, migrator: migrator)
+            try migrator.migrate(dbQueue)
+            if let databaseURL {
+                Logger.database.info("Database initialized at \(databaseURL.path, privacy: .public)")
+            } else {
+                Logger.database.info("Database initialized")
+            }
         }
     }
 
@@ -51,50 +55,52 @@ final class DatabaseManager {
         try self.init(sharedFileAt: try Self.defaultDatabaseURL())
     }
 
-    /// A manager on the database file at `databaseURL`, sharing its queue
-    /// with every other manager on that file.
+    /// A manager on the database file at `databaseURL`, sharing its pool
+    /// with every other manager on that file. Migrations run once when the
+    /// shared pool is first opened so subsequent `DatabaseManager()` calls
+    /// never trigger a `DatabasePool` exclusive write barrier.
     nonisolated convenience init(sharedFileAt databaseURL: URL) throws {
-        let queue = try Self.sharedQueue(at: databaseURL)
-        do {
-            try self.init(dbQueue: queue, databaseURL: databaseURL)
-        } catch {
-            // A database that fails to open may be moved aside and recreated
-            // (DatabaseBootstrap); the next manager must not reuse this queue.
-            Self.forgetSharedQueue(queue, at: databaseURL)
-            throw error
-        }
+        let pool = try Self.sharedPool(at: databaseURL)
+        try self.init(dbQueue: pool, databaseURL: databaseURL, skipMigration: true)
     }
 
-    /// Every manager opened on the same database file shares one queue. GRDB's
-    /// live observations only see writes made through the queue they watch, so
-    /// with a queue per manager the History and Home views missed each new
-    /// dictation (saved through the app's own manager) until they reloaded.
-    private nonisolated static let sharedQueues = OSAllocatedUnfairLock<[String: DatabaseQueue]>(initialState: [:])
+    /// Every manager opened on the same database file shares one `DatabasePool`.
+    /// GRDB's live observations only see writes made through the writer they
+    /// watch, and `DatabasePool` lets concurrent WAL readers (Coach, History,
+    /// Link, Semantic Memory) execute in parallel without blocking dictation saves.
+    private nonisolated static let sharedPools = OSAllocatedUnfairLock<[String: DatabasePool]>(initialState: [:])
+    /// Serializes cold first-open + migration for a given file path without
+    /// holding an unfair spinlock across disk I/O.
+    private nonisolated static let sharedPoolOpenLock = NSLock()
 
-    private nonisolated static func forgetSharedQueue(_ queue: DatabaseQueue, at databaseURL: URL) {
-        sharedQueues.withLock { queues in
-            if queues[databaseURL.path] === queue {
-                queues[databaseURL.path] = nil
-            }
+    private nonisolated static func sharedPool(at databaseURL: URL) throws -> DatabasePool {
+        let key = databaseURL.path
+        if let existing = sharedPools.withLock({ $0[key] }) {
+            return existing
         }
-    }
+        sharedPoolOpenLock.lock()
+        defer { sharedPoolOpenLock.unlock() }
 
-    private nonisolated static func sharedQueue(at databaseURL: URL) throws -> DatabaseQueue {
-        try sharedQueues.withLock { queues in
-            if let queue = queues[databaseURL.path] { return queue }
-            var config = Configuration()
-            config.prepareDatabase { db in
-                // WAL + NORMAL gives crash-safe durability while eliminating the
-                // rollback-journal double-F_FULLFSYNC stall (~6-18 ms per write)
+        if let existing = sharedPools.withLock({ $0[key] }) {
+            return existing
+        }
+        var config = Configuration()
+        config.prepareDatabase { db in
+            try db.execute(sql: "PRAGMA busy_timeout = 5000")
+            if !db.configuration.readonly {
+                // DatabasePool opens the writer in WAL mode automatically;
+                // NORMAL synchronous eliminates the double-F_FULLFSYNC stall
                 // on the pre-injection dictation history save path.
-                _ = try String.fetchOne(db, sql: "PRAGMA journal_mode = WAL")
                 try db.execute(sql: "PRAGMA synchronous = NORMAL")
-                try db.execute(sql: "PRAGMA busy_timeout = 5000")
             }
-            let queue = try DatabaseQueue(path: databaseURL.path, configuration: config)
-            queues[databaseURL.path] = queue
-            return queue
         }
+        let pool = try DatabasePool(path: key, configuration: config)
+        let migrator = Self.schemaMigrator
+        try Self.backupBeforePendingMigrations(dbQueue: pool, databaseURL: databaseURL, backupDirectoryURL: nil, migrator: migrator)
+        try migrator.migrate(pool)
+        Logger.database.info("Database initialized at \(key, privacy: .public)")
+        sharedPools.withLock { $0[key] = pool }
+        return pool
     }
 
     nonisolated static func applicationSupportRootURL() throws -> URL {
@@ -263,7 +269,7 @@ final class DatabaseManager {
     /// A database file that already has data gets a backup before any new
     /// migration changes it (sync v2 rewrites how every row is tracked).
     nonisolated private static func backupBeforePendingMigrations(
-        dbQueue: DatabaseQueue,
+        dbQueue: any DatabaseWriter,
         databaseURL: URL?,
         backupDirectoryURL: URL?,
         migrator: DatabaseMigrator

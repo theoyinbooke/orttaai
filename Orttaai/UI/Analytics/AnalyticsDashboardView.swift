@@ -473,14 +473,8 @@ nonisolated struct AppWordCount: Identifiable {
 /// dictate, and how fast it runs. The range is picked in the page header.
 struct AnalyticsDashboardView: View {
     let range: AnalyticsTimeRange
-    @State private var viewModel: AnalyticsDashboardViewModel
+    @State private var viewModel = AnalyticsDashboardViewModel()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    @MainActor
-    init(range: AnalyticsTimeRange, viewModel: AnalyticsDashboardViewModel? = nil) {
-        self.range = range
-        _viewModel = State(initialValue: viewModel ?? AnalyticsDashboardViewModel())
-    }
 
     var body: some View {
         GeometryReader { proxy in

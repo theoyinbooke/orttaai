@@ -49,6 +49,24 @@ public struct CoachScene: Sendable, Identifiable, Hashable {
 
     public static func scenes(for track: CoachTrack) -> [CoachScene] { all.filter { $0.track == track } }
 
+    /// Builds an ad-hoc voice roleplay scene from the user's own situation
+    /// ("Tell a client Friday's launch slips to Monday", "Prep my investor update").
+    public static func custom(situation: String, track: CoachTrack = .messages) -> CoachScene {
+        let trimmed = situation.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = trimmed.count > 44 ? String(trimmed.prefix(43)) + "…" : trimmed
+        return CoachScene(
+            id: "custom-\(abs(trimmed.hashValue))",
+            track: track,
+            title: title.isEmpty ? "Rehearse a conversation" : title,
+            partnerName: "Jordan",
+            partnerRole: "Your conversation partner",
+            partnerBrief: "The speaker wants to rehearse this real situation: \"\(trimmed)\". Play the person on the other side naturally, realistically, and concisely (1–2 short spoken sentences per turn). Push back gently once on the hardest part, ask a realistic follow-up if anything is vague, and agree once their message is clear and convincing.",
+            opening: "I'm listening. Go ahead when you're ready.",
+            goal: trimmed.isEmpty ? "Deliver your point clearly" : trimmed,
+            goalQuestion: "Did the speaker handle \"\(trimmed)\" clearly, directly, and convincingly?"
+        )
+    }
+
     public static let all: [CoachScene] = [
         CoachScene(
             id: "brief-agent", track: .prompting, title: "Brief an agent",

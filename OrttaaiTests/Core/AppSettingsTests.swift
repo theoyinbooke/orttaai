@@ -85,16 +85,30 @@ final class AppSettingsTests: XCTestCase {
 
     func testPolishEngineChoice() {
         let settings = AppSettings()
+        settings.polishEngine = PolishEngineChoice.polishProV3.rawValue
+        XCTAssertEqual(settings.polishEngineChoice, .polishProV3)
+        XCTAssertTrue(settings.usesPolishProV3)
+        XCTAssertTrue(settings.usesBuiltInPolish)
+        XCTAssertFalse(settings.usesS1MiniPolish)
+        XCTAssertFalse(settings.usesLocalLLMPolish)
+
+        settings.polishEngine = PolishEngineChoice.s1Mini.rawValue
+        XCTAssertEqual(settings.polishEngineChoice, .s1Mini)
+        XCTAssertTrue(settings.usesS1MiniPolish)
+        XCTAssertTrue(settings.usesBuiltInPolish)
+        XCTAssertFalse(settings.usesPolishProV3)
+
         settings.polishEngine = "localLLM"
         XCTAssertEqual(settings.polishEngineChoice, .localLLM)
         XCTAssertTrue(settings.usesLocalLLMPolish)
+        XCTAssertFalse(settings.usesBuiltInPolish)
         settings.polishEngine = "something-old"
-        XCTAssertEqual(settings.polishEngineChoice, .s1Mini, "unknown values use the built-in engine")
+        XCTAssertEqual(settings.polishEngineChoice, .polishProV3, "unknown values use the built-in v3 engine")
         settings.polishEngine = PolishEngineChoice.appleIntelligence.rawValue
         XCTAssertEqual(
             settings.polishEngineChoice,
-            AppleIntelligencePolishProcessor.isModelAvailable ? .appleIntelligence : .s1Mini,
-            "Apple Intelligence falls back to S1-mini where it can't run"
+            AppleIntelligencePolishProcessor.isModelAvailable ? .appleIntelligence : .polishProV3,
+            "Apple Intelligence falls back to OrttaKey Polish Pro v3 where it can't run"
         )
     }
 
@@ -127,6 +141,35 @@ final class AppSettingsTests: XCTestCase {
         defaults.set(true, forKey: "lowLatencyModeEnabled")
         _ = AppSettings(defaults: defaults)
         XCTAssertNil(defaults.object(forKey: "lowLatencyModeEnabled"))
+    }
+
+    func testRepeatedInitDoesNotPostUserDefaultsDidChangeNotification() {
+        let suiteName = "com.orttaai.tests.appsettings.\(UUID().uuidString)"
+        guard let suite = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Expected isolated UserDefaults suite")
+            return
+        }
+        defer { suite.removePersistentDomain(forName: suiteName) }
+
+        // First init completes one-time migrations on the isolated suite.
+        _ = AppSettings(defaults: suite)
+
+        var notificationCount = 0
+        let observer = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: suite,
+            queue: nil
+        ) { _ in
+            notificationCount += 1
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        // Subsequent inits must not mutate defaults or emit change
+        // notifications (which cause SwiftUI @AppStorage invalidation loops).
+        _ = AppSettings(defaults: suite)
+        _ = AppSettings(defaults: suite)
+
+        XCTAssertEqual(notificationCount, 0)
     }
 
     func testQualityDefaultsUseBalancedDecodeAndNoLLMRewrite() {

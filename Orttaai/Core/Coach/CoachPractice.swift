@@ -50,6 +50,8 @@ struct CoachRepResult: Equatable {
     var judgeModel: String?
     var figures: [CoachRepFigure]
     var durationMs: Int
+    /// Optional 5/5 spoken rewrite of what the speaker just said.
+    var tighterVersion: String? = nil
 }
 
 /// Progress on one skill, from its reps.
@@ -105,6 +107,7 @@ final class CoachPracticeSession: ObservableObject {
     private let usualSummary: CoachSummary?
     private var meter: Task<Void, Never>?
     private var noteTask: Task<Void, Never>?
+    private var noteGeneration = 0
     private var cancelled = false
 
     init(plan: CoachRepPlan, database: DatabaseManager?, progress: CoachSkillProgress?, usualSummary: CoachSummary?) {
@@ -195,6 +198,7 @@ final class CoachPracticeSession: ObservableObject {
 
     func cancel() {
         cancelled = true
+        noteGeneration &+= 1
         meter?.cancel()
         meter = nil
         noteTask?.cancel()
@@ -223,9 +227,27 @@ final class CoachPracticeSession: ObservableObject {
             && CoachModels.judgeTrusted(setup)
             && (installedModels?.contains(setup.judgeModel) == true)
 
+        let judgedQuestions: [CoachQuestion] = plan.skill.checks.compactMap {
+            if case .judged(let question) = $0 { return question }
+            return nil
+        }
+        var batchedVerdicts: [CoachQuestion: (answer: JudgeAnswer, confidence: Double)] = [:]
+        if judgeAvailable, !judgedQuestions.isEmpty {
+            let label = judgedQuestions.count == 1
+                ? "Checking: \(judgedQuestions[0].label.lowercased())…"
+                : "Checking \(judgedQuestions.count) skills…"
+            phase = .scoring(label)
+            batchedVerdicts = await CoachModels.judgeBatch(
+                questions: judgedQuestions,
+                text: written,
+                context: plan.instruction,
+                setup: setup
+            )
+            guard !cancelled else { return }
+        }
+
         var results: [CheckResult] = []
         for check in plan.skill.checks {
-            guard !cancelled else { return }
             switch check {
             case .counted(let count):
                 results.append(.counted(count, measures))
@@ -234,9 +256,7 @@ final class CoachPracticeSession: ObservableObject {
                     results.append(CheckResult(check: check, answer: nil))
                     continue
                 }
-                phase = .scoring("Checking: \(question.label.lowercased())…")
-                let verdict = await CoachModels.judge(question, text: written, context: plan.instruction, setup: setup)
-                guard !cancelled else { return }
+                let verdict = batchedVerdicts[question]
                 results.append(CheckResult(check: check, answer: verdict?.answer, confidence: verdict?.confidence))
             case .goal:
                 // Only scenes have a goal.
@@ -283,16 +303,53 @@ final class CoachPracticeSession: ObservableObject {
             let prompt = plan.persona.notePrompt(skill: plan.skill, results: results, facts: facts, score: score)
             let allowed = CoachNoteGuard.allowedNumbers(from: numbers)
             noteTask?.cancel()
+            noteGeneration &+= 1
+            let generation = noteGeneration
             noteTask = Task { @MainActor [weak self] in
-                let generated = await CoachModels.note(prompt: prompt, allowed: allowed, setup: setup)
-                guard !Task.isCancelled, let self, case .revealed(var current) = self.phase,
-                      current.plan.id == result.plan.id else { return }
-                if let generated {
-                    current.note = generated
-                    self.phase = .revealed(current)
+                let streamState = OSAllocatedUnfairLock(initialState: (finished: false, nextSeq: 0))
+                var lastAppliedSeq = 0
+                let generated = await withTaskCancellationHandler {
+                    await CoachModels.noteStream(prompt: prompt, allowed: allowed, setup: setup) { partial in
+                        let seq: Int? = streamState.withLock { state in
+                            guard !state.finished else { return nil }
+                            state.nextSeq += 1
+                            return state.nextSeq
+                        }
+                        guard let seq else { return }
+                        Task { @MainActor [weak self] in
+                            guard !streamState.withLock({ $0.finished }),
+                                  let self, !self.cancelled, self.noteGeneration == generation,
+                                  seq > lastAppliedSeq,
+                                  case .revealed(var current) = self.phase,
+                                  current.plan.id == result.plan.id else { return }
+                            lastAppliedSeq = seq
+                            current.note = partial
+                            self.phase = .revealed(current)
+                        }
+                    }
+                } onCancel: {
+                    streamState.withLock { $0.finished = true }
                 }
+                streamState.withLock { $0.finished = true }
+                guard !Task.isCancelled, let self, !self.cancelled, self.noteGeneration == generation,
+                      case .revealed(var current) = self.phase,
+                      current.plan.id == result.plan.id else { return }
+                current.note = generated ?? fallback
+                self.phase = .revealed(current)
                 if CoachPreferences.readsAloud {
                     CoachVoice.shared.speak(current.note)
+                }
+                if let tighter = await CoachModels.tighterVersion(
+                    text: written,
+                    skill: plan.skill,
+                    instruction: plan.instruction,
+                    setup: setup
+                ) {
+                    guard !Task.isCancelled, !self.cancelled, self.noteGeneration == generation,
+                          case .revealed(var updated) = self.phase,
+                          updated.plan.id == result.plan.id else { return }
+                    updated.tighterVersion = tighter
+                    self.phase = .revealed(updated)
                 }
             }
         } else if CoachPreferences.readsAloud {

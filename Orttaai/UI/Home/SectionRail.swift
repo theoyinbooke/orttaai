@@ -31,17 +31,8 @@ struct SectionRail: View {
                 .padding(.top, 18)
                 .padding(.bottom, onExpand == nil ? 18 : 8)
             if let onExpand {
-                Button(action: onExpand) {
-                    Image(systemName: "sidebar.left")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(muted)
-                        .frame(width: 44, height: 32)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Show the sidebar")
-                .accessibilityLabel("Show the sidebar")
-                .padding(.bottom, 8)
+                SectionRailExpandButton(muted: muted, action: onExpand)
+                    .padding(.bottom, 8)
             }
             ForEach(Self.workspace) { section in
                 railButton(section)
@@ -67,36 +58,92 @@ struct SectionRail: View {
     }
 
     private var ground: Color {
-        // Solid, so it stays dark beside a light page.
-        look == .coach ? CoachStyle.rail : Color(hex: "252527")
+        // Solid deep rail across both Coach and collapsed sidebar states.
+        CoachStyle.rail
     }
 
     private var muted: Color {
-        look == .coach ? CoachStyle.muted : Color.Orttaai.textSecondary
+        Color(hex: "8F8B86")
     }
 
     private var divider: Color {
-        look == .coach ? Color.white.opacity(0.05) : Color.Orttaai.border
+        Color.white.opacity(0.06)
     }
 
     private func railButton(_ section: HomeSection) -> some View {
-        let selected = navigation.selectedSection == section
-        return Button {
+        SectionRailButton(
+            section: section,
+            isSelected: navigation.selectedSection == section,
+            muted: muted
+        ) {
             navigation.selectedSection = section
-        } label: {
+        }
+    }
+}
+
+private struct SectionRailButton: View {
+    let section: HomeSection
+    let isSelected: Bool
+    let muted: Color
+    let action: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
             Image(systemName: section.icon)
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(selected ? Color.Orttaai.accent : muted)
+                .font(.system(size: 16, weight: isSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? Color.Orttaai.accent : (isHovering ? Color(hex: "ECE8E2") : muted))
                 .frame(width: 44, height: 44)
                 .background(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(selected ? Color.Orttaai.accent.opacity(0.16) : .clear)
+                        .fill(tileFill)
                 )
-                .contentShape(Rectangle())
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(
+                            isSelected ? Color.Orttaai.accent.opacity(0.24) : .clear,
+                            lineWidth: 0.75
+                        )
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .animation(.easeOut(duration: 0.14), value: isSelected)
+        .animation(.easeOut(duration: 0.12), value: isHovering)
         .help(section == .coach ? "Coach (beta)" : section.title)
         .accessibilityLabel(section.title)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private var tileFill: Color {
+        if isSelected { return Color.Orttaai.accent.opacity(0.16) }
+        if isHovering { return Color.white.opacity(0.06) }
+        return .clear
+    }
+}
+
+private struct SectionRailExpandButton: View {
+    let muted: Color
+    let action: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "sidebar.left")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(isHovering ? Color(hex: "ECE8E2") : muted)
+                .frame(width: 44, height: 32)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(isHovering ? Color.white.opacity(0.06) : .clear)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: isHovering)
+        .help("Show the sidebar")
+        .accessibilityLabel("Show the sidebar")
     }
 }

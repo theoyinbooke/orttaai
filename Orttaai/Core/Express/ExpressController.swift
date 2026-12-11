@@ -173,6 +173,26 @@ final class ExpressController {
         switchError = nil
     }
 
+    /// Cancels an active download or model switch and restores the previous
+    /// status without leaving the UI stuck in `.downloading` / `.checking`.
+    func cancelDownload() {
+        guard case .downloading = status else { return }
+        pendingModel = nil
+        switchError = nil
+        startChange { controller, _ in
+            if !controller.hasDownloadedModels, controller.settings.expressEngineEnabled {
+                controller.settings.expressEngineEnabled = false
+            }
+            await controller.updateStatus()
+        }
+    }
+
+    /// Retries turning Express on (or downloading the selected model) after a
+    /// failed attempt; any already-downloaded files/bytes resume automatically.
+    func retry() {
+        setEnabled(true)
+    }
+
     func setWordBoostEnabled(_ enabled: Bool) {
         settings.expressWordBoostEnabled = enabled
         Task { await applyWordBoostVocabulary() }

@@ -62,9 +62,19 @@ public nonisolated enum PolishChecker {
         max(2, outputWords / 12)
     }
 
-    /// - Parameter protected: your words (Words tab) found in the input,
-    ///   spelled your way; each must come through exactly as written.
-    public static func check(_ candidate: String, against input: String, protecting protected: [String] = []) -> Verdict {
+    /// - Parameters:
+    ///   - protected: your words (Words tab) found in the input, spelled your
+    ///     way; each must come through exactly as written.
+    ///   - hintedWords: personal dictionary hints passed via `[Words: ...]`
+    ///     (v3). Whitelisted in the invented-word/name guard so valid phonetic
+    ///     resolutions (`"orbit"` → `"Arhbit"`, `"auto ai"` → `"Orttaai"`) are
+    ///     accepted while unhinted invented names stay rejected.
+    public static func check(
+        _ candidate: String,
+        against input: String,
+        protecting protected: [String] = [],
+        hintedWords: [String] = []
+    ) -> Verdict {
         let output = cleaned(candidate, input: input)
         guard !output.isEmpty else { return .rejected(.empty) }
 
@@ -90,13 +100,19 @@ public nonisolated enum PolishChecker {
         }
 
         let said = Set(words(in: input))
-        // A name it brings in (capitalised mid-sentence, never said) is
-        // something it made up or looked up: an answer, not a clean-up.
-        let names = capitalisedWords(in: output).filter { !said.contains($0) && !allowedAdditions.contains($0) }
+        let hinted = Set(hintedWords.flatMap { words(in: $0) })
+        // A name it brings in (capitalised mid-sentence, never said and not a
+        // passed `[Words:]` hint) is something it made up or looked up: an
+        // answer, not a clean-up.
+        let names = capitalisedWords(in: output).filter {
+            !said.contains($0) && !hinted.contains($0) && !allowedAdditions.contains($0)
+        }
         if !names.isEmpty { return .rejected(.inventedWords(Array(names.prefix(5)))) }
 
         let outputWords = words(in: output)
-        let added = outputWords.filter { !said.contains($0) && !allowedAdditions.contains($0) && !isNumberWord($0) }
+        let added = outputWords.filter {
+            !said.contains($0) && !hinted.contains($0) && !allowedAdditions.contains($0) && !isNumberWord($0)
+        }
         if added.count > addedWordAllowance(outputWords: outputWords.count) {
             return .rejected(.inventedWords(Array(added.prefix(5))))
         }

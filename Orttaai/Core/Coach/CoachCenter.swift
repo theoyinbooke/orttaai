@@ -144,7 +144,97 @@ final class CoachCenter: ObservableObject {
         }
     }
 
+    /// A recent real dictation picked as a high-value 30-second Redo.
+    struct RedoCandidate: Identifiable, Equatable {
+        let quote: CoachQuote
+        let skill: CoachSkill
+        let reason: String
+        var id: Int64 { quote.id }
+    }
+
     // MARK: Practice
+
+    /// Returns up to `limit` recent dictations that are worth redoing aloud
+    /// (fillers, wordy sentences, or recent AI/People prompts), fetched off main.
+    func recentRedoCandidates(limit: Int = 3) async -> [RedoCandidate] {
+        guard let database, !recentInputs.isEmpty else { return [] }
+        let overrides = CoachPreferences.overrides
+        let candidates: [(id: Int64, skill: CoachSkill, reason: String)] = recentInputs
+            .reversed()
+            .filter { $0.measures.words >= 12 }
+            .compactMap { input -> (id: Int64, skill: CoachSkill, reason: String, priority: Int)? in
+                guard let mode = CoachAppCatalog.mode(bundleID: input.bundleID, appName: input.appName, overrides: overrides) else {
+                    return nil
+                }
+                let track = CoachTrack.track(for: mode)
+                let skill = snapshot?.currentSkill(in: track) ?? track.skills[0]
+                let fillers = input.measures.umUh + input.measures.phraseFillers
+                let avgSentence = input.measures.sentenceLengths.isEmpty
+                    ? 0
+                    : input.measures.sentenceLengths.reduce(0, +) / input.measures.sentenceLengths.count
+                if fillers >= 2 {
+                    return (input.id, CoachTrack.delivery.skills.first { $0.check == .counted(.measure(.fillers)) } ?? skill, "\(fillers) fillers · tighten it up", 3)
+                }
+                if avgSentence >= 24 {
+                    return (input.id, CoachTrack.delivery.skills.first { $0.check == .counted(.measure(.sentences)) } ?? skill, "Long sentences · make it crisp", 2)
+                }
+                if mode == .ai || mode == .people {
+                    return (input.id, skill, "\(skill.title)", 1)
+                }
+                return nil
+            }
+            .sorted { $0.priority > $1.priority }
+            .prefix(limit)
+            .map { ($0.id, $0.skill, $0.reason) }
+
+        guard !candidates.isEmpty else { return [] }
+        let ids = candidates.map(\.id)
+        let quotes = await Task.detached(priority: .userInitiated) {
+            (try? database.fetchCoachQuotes(ids: ids)) ?? [:]
+        }.value
+        return candidates.compactMap { item in
+            guard let quote = quotes[item.id], !quote.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return RedoCandidate(quote: quote, skill: item.skill, reason: item.reason)
+        }
+    }
+
+    /// Opens a Redo session pre-loaded with a specific real dictation quote.
+    func beginRedo(_ skill: CoachSkill, source: CoachQuote, spoken: Bool = true) {
+        cancelBackgroundJudging()
+        let mode = skill.track.mode ?? snapshot?.busiestMode
+        let plan = CoachRepPlan(
+            skill: skill,
+            kind: .redo,
+            spoken: spoken,
+            instruction: CoachRepPlanner.instruction(skill: skill, kind: .redo, hasSource: true),
+            source: source,
+            persona: CoachPreferences.persona(for: mode)
+        )
+        activeSession?.cancel()
+        activeSession = CoachPracticeSession(
+            plan: plan,
+            database: database,
+            progress: snapshot?.progress(skill),
+            usualSummary: snapshot?.shape(for: mode).nowSummary
+        )
+    }
+
+    /// Maps a habit target back to its best concrete practice skill.
+    func skill(for target: CoachHabitTarget, mode: CoachMode?) -> CoachSkill {
+        switch target {
+        case .measure(let measure):
+            return CoachTrack.skill(for: .measure(measure), mode: mode)
+        case .question(let question):
+            return CoachTrack.skill(for: .question(question), mode: mode)
+        }
+    }
+
+    /// Starts a live voice roleplay scene tailored to the user's own scenario.
+    func beginCustomScene(situation: String, track: CoachTrack = .messages) {
+        let trimmed = situation.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        beginScene(CoachScene.custom(situation: trimmed, track: track))
+    }
 
     /// Sets up a rep and opens it in the Studio.
     func beginRep(_ skill: CoachSkill, kind: CoachRepKind, spoken: Bool) async {
@@ -252,14 +342,27 @@ final class CoachCenter: ObservableObject {
         let generation = monthCacheGeneration
         let overrides = CoachPreferences.overrides
         let report = try? await Task.detached(priority: .userInitiated) {
-            CoachMonthReportBuilder.build(
+            let calendar = Calendar.current
+            let monthInterval = calendar.dateInterval(of: .month, for: date)
+            let previousStart = monthInterval.flatMap { calendar.date(byAdding: .month, value: -1, to: $0.start) }
+            let habits = try database.fetchCoachHabits()
+            let hasOverlappingHabit = monthInterval.map { interval in
+                habits.contains { $0.startedAt < interval.end && ($0.endedAt ?? .distantFuture) >= interval.start }
+            } ?? true
+            // Without overlapping habits (which need up to 20 pre-habit samples
+            // of arbitrary age), only the target month + previous month are needed.
+            let since = hasOverlappingHabit ? nil : previousStart
+            let inputs = try database.fetchCoachInputs(since: since, before: monthInterval?.end)
+            let firstInputDate = since != nil ? try database.fetchFirstCoachInputDate() : nil
+            return CoachMonthReportBuilder.build(
                 month: date,
-                inputs: try database.fetchCoachInputs(),
-                habits: try database.fetchCoachHabits(),
+                inputs: inputs,
+                habits: habits,
                 reps: try database.fetchCoachReps(),
                 scores: try database.fetchCoachJudgementScores(model: judgeModel),
                 overrides: overrides,
-                quotes: { ids in (try? database.fetchCoachQuotes(ids: ids)) ?? [:] }
+                quotes: { ids in (try? database.fetchCoachQuotes(ids: ids)) ?? [:] },
+                firstInputDate: firstInputDate
             )
         }.value
         if let report, generation == monthCacheGeneration {

@@ -197,6 +197,65 @@ nonisolated enum CoachModels {
         return await ask(questionText: questionText, text: text, context: context, model: setup.judgeModel, setup: setup)
     }
 
+    /// Evaluates multiple questions against the same speech in one structured
+    /// LLM call so prompt prefill runs once instead of N times, falling back
+    /// per question if any key is missing from the batch response.
+    static func judgeBatch(
+        questions: [CoachQuestion],
+        text: String,
+        context: String?,
+        setup: CoachModelSetup
+    ) async -> [CoachQuestion: (answer: JudgeAnswer, confidence: Double)] {
+        guard !questions.isEmpty, judgeTrusted(setup) else { return [:] }
+        if questions.count == 1, let only = questions.first {
+            if let verdict = await judge(only, text: text, context: context, setup: setup) {
+                return [only: verdict]
+            }
+            return [:]
+        }
+        let client = LocalLLM.client(for: setup.provider)
+        let items = questions.map { (id: $0.rawValue, questionText: $0.question) }
+        let ids = items.map(\.id)
+        var results: [CoachQuestion: (answer: JudgeAnswer, confidence: Double)] = [:]
+        do {
+            let reply = try await client.generate(
+                baseURLString: setup.endpoint,
+                model: setup.judgeModel,
+                prompt: CoachJudgePrompt.batchPrompt(questions: items, text: text, context: context),
+                timeoutMs: 60_000,
+                think: setup.provider.supportsThinkFlag ? false : nil,
+                format: "json",
+                formatJSONSchema: CoachJudgePrompt.batchSchema(ids: ids),
+                temperature: 0,
+                numPredict: max(96, questions.count * 48),
+                numContext: contextLength,
+                keepAlive: "10m"
+            )
+            let parsed = CoachJudgePrompt.parseBatch(reply, ids: ids)
+            for question in questions {
+                if let verdict = parsed[question.rawValue] {
+                    results[question] = verdict
+                }
+            }
+        } catch is CancellationError {
+            return results
+        } catch let urlError as URLError {
+            Logger.dictation.info("Coach batched judge stopped on transport error (\(urlError.code.rawValue)): \(urlError.localizedDescription)")
+            return results
+        } catch {
+            Logger.dictation.info("Coach batched judge fell back to per-question checks: \(error.localizedDescription)")
+        }
+
+        // Fall back individually for any question omitted by the batch reply.
+        for question in questions where results[question] == nil {
+            guard !Task.isCancelled else { break }
+            if let verdict = await judge(question, text: text, context: context, setup: setup) {
+                results[question] = verdict
+            }
+        }
+        return results
+    }
+
     /// Any model's answer, trusted or not: for grading and comparing.
     static func ask(questionText: String, text: String, context: String?, model: String, setup: CoachModelSetup) async -> (answer: JudgeAnswer, confidence: Double)? {
         let client = LocalLLM.client(for: setup.provider)
@@ -223,25 +282,95 @@ nonisolated enum CoachModels {
 
     /// The coach model's note, if it wrote one that keeps to the facts.
     static func note(prompt: String, allowed: Set<String>, setup: CoachModelSetup) async -> String? {
+        await noteStream(prompt: prompt, allowed: allowed, setup: setup, onPartial: nil)
+    }
+
+    /// Streams the coach model's note so reveal text updates progressively
+    /// while still enforcing `CoachNoteGuard` on every published prefix and
+    /// on the completed note.
+    static func noteStream(
+        prompt: String,
+        allowed: Set<String>,
+        setup: CoachModelSetup,
+        onPartial: (@Sendable (String) -> Void)?
+    ) async -> String? {
+        let client = LocalLLM.client(for: setup.provider)
+        do {
+            let reply = try await client.chatStream(
+                baseURLString: setup.endpoint,
+                model: setup.coachModel,
+                messages: [OllamaChatMessage(role: .user, content: prompt)],
+                timeoutMs: 25_000,
+                think: setup.provider.supportsThinkFlag ? false : nil,
+                temperature: 0.6,
+                numPredict: 120,
+                numContext: contextLength,
+                keepAlive: "10m",
+                onDelta: { raw in
+                    guard let onPartial else { return }
+                    let cleaned = CoachNoteGuard.cleaned(raw)
+                    // Hold back prefixes that end mid-number (e.g. "1" on the way
+                    // to "150") so disallowed multi-digit numbers never flash in UI.
+                    if let last = cleaned.last, last.isNumber || last == "." {
+                        return
+                    }
+                    if CoachNoteGuard.accepts(cleaned, allowed: allowed) {
+                        onPartial(cleaned)
+                    }
+                }
+            )
+            let note = CoachNoteGuard.cleaned(reply)
+            return CoachNoteGuard.accepts(note, allowed: allowed) ? note : nil
+        } catch {
+            Logger.dictation.info("Coach note fell back to the coach's line: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    /// Generates a crisp, natural spoken rewrite ("Here's a tighter 5/5 version
+    /// of what you just said") grounded strictly in the speaker's own words.
+    static func tighterVersion(
+        text: String,
+        skill: CoachSkill,
+        instruction: String,
+        setup: CoachModelSetup
+    ) async -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 20 else { return nil }
+        let prompt = """
+        Rewrite what the speaker just said into a tighter, clearer spoken version that nails this skill: \(skill.title) (\(skill.why)).
+        Context: \(instruction)
+
+        Rules:
+        - Keep ONLY the speaker's own facts, names, dates, and numbers—never invent new details.
+        - Sound natural spoken aloud in 1–3 crisp sentences.
+        - Reply with ONLY the rewritten quote, no preamble, no label, no quotation marks.
+
+        What they said:
+        <<<
+        \(trimmed)
+        >>>
+        """
         let client = LocalLLM.client(for: setup.provider)
         do {
             let reply = try await client.generate(
                 baseURLString: setup.endpoint,
                 model: setup.coachModel,
                 prompt: prompt,
-                timeoutMs: 25_000,
+                timeoutMs: 20_000,
                 think: setup.provider.supportsThinkFlag ? false : nil,
                 format: nil,
                 formatJSONSchema: nil,
-                temperature: 0.6,
-                numPredict: 120,
+                temperature: 0.35,
+                numPredict: 140,
                 numContext: contextLength,
                 keepAlive: "10m"
             )
-            let note = CoachNoteGuard.cleaned(reply)
-            return CoachNoteGuard.accepts(note, allowed: allowed) ? note : nil
+            let cleaned = CoachNoteGuard.cleaned(reply)
+            guard !cleaned.isEmpty, cleaned.count <= 420,
+                  cleaned.lowercased() != trimmed.lowercased() else { return nil }
+            return cleaned
         } catch {
-            Logger.dictation.info("Coach note fell back to the coach's line: \(error.localizedDescription)")
             return nil
         }
     }

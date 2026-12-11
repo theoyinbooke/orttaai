@@ -106,4 +106,22 @@ final class CoachSceneTests: XCTestCase {
         XCTAssertTrue(indexes.contains("idx_coach_judgement_judgedAt"))
         XCTAssertTrue(indexes.contains("idx_coach_metric_version"))
     }
+
+    func testBoundedFetchCoachInputsAndFirstDate() throws {
+        let db = try makeDatabase()
+        let t1 = Date(timeIntervalSince1970: 1_700_000_000)
+        let t2 = Date(timeIntervalSince1970: 1_705_000_000)
+        let t3 = Date(timeIntervalSince1970: 1_710_000_000)
+        let id1 = try db.saveTranscription(text: "Sample dictation 1", appName: "Notes", bundleID: "com.apple.Notes", recordingMs: 2_000, processingMs: 100, modelId: "m", rawText: "Sample dictation 1", createdAt: t1)
+        let id2 = try db.saveTranscription(text: "Sample dictation 2", appName: "Notes", bundleID: "com.apple.Notes", recordingMs: 2_000, processingMs: 100, modelId: "m", rawText: "Sample dictation 2", createdAt: t2)
+        let id3 = try db.saveTranscription(text: "Sample dictation 3", appName: "Notes", bundleID: "com.apple.Notes", recordingMs: 2_000, processingMs: 100, modelId: "m", rawText: "Sample dictation 3", createdAt: t3)
+        let measures = DictationMeasures(words: 3, umUh: 0, phraseFillers: 0, wpm: 130, sentenceLengths: [3], repeats: 0, polishChangeRatio: 0, rawKnown: true)
+        try db.saveCoachMetrics([(id1, measures), (id2, measures), (id3, measures)])
+
+        let bounded = try db.fetchCoachInputs(since: t2, before: t3)
+        XCTAssertEqual(bounded.map(\.id), [id2])
+
+        let firstDate = try db.fetchFirstCoachInputDate()
+        XCTAssertEqual(firstDate?.timeIntervalSince1970 ?? 0, t1.timeIntervalSince1970, accuracy: 0.01)
+    }
 }

@@ -13,7 +13,7 @@ import OrttaaiSyncCore
 nonisolated final class MacLinkHost: LinkHost, @unchecked Sendable {
     private let store: MacSyncStore
 
-    init(dbQueue: DatabaseQueue, device: SyncDeviceInfo) {
+    init(dbQueue: any DatabaseWriter, device: SyncDeviceInfo) {
         store = MacSyncStore(dbQueue: dbQueue, device: device)
     }
 

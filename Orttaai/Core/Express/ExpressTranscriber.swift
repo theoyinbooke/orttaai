@@ -30,6 +30,12 @@ protocol ExpressBackend: Actor {
     func setSoundAnchors(_ book: SoundAnchorBook) async
     /// Each heard word the sound anchors judged in the last decode.
     func soundDecisions() async -> [SoundAnchorJudge.Decision]
+    /// Installs the dictation language ("en", "fr", "auto", …) for multilingual
+    /// Express models (Cohere Transcribe 2.0 Nano).
+    func setLanguage(_ language: String) async
+    /// Warms all resident model buckets so the first dictation of any length
+    /// avoids first-prediction ANE latency.
+    func warmUp() async
     /// What a fix teaches: in this recording you said `term` where the
     /// dictation had `heard`.
     func learnSound(from audioSamples: [Float], heard: String, term: String, occurrence: Int) async throws -> ExpressLearnedSound?
@@ -49,6 +55,8 @@ extension ExpressBackend {
     func prepareWordBoost(_ audioPrefix: [Float]) async {}
     func discardPreparedWordBoost() async {}
     func setSoundAnchors(_ book: SoundAnchorBook) async {}
+    func setLanguage(_ language: String) async {}
+    func warmUp() async {}
     func soundDecisions() async -> [SoundAnchorJudge.Decision] { [] }
     func learnSound(from audioSamples: [Float], heard: String, term: String, occurrence: Int) async throws -> ExpressLearnedSound? { nil }
 }
@@ -92,27 +100,39 @@ actor ExpressTranscriber: ExpressBackend {
         let frameDuration: Double
     }
 
-    private let asr: AsrManager
+    private enum SpeechRecognizer {
+        case fluid(AsrManager)
+        case cohere(CohereSpeechEngine)
+    }
+
+    private let recognizer: SpeechRecognizer
     private let wordBoostModel: WordBoostModel?
     private var wordBoost: WordBoostSession?
+    private var language: String = "en"
     /// Chunks scored for the current recording, by first sample.
     private var scoredChunks: [Int: ScoredChunk] = [:]
     private var preparing: Task<Void, Never>?
     private var isTranscribing = false
 
-    private init(asr: AsrManager, wordBoostModel: WordBoostModel?) {
-        self.asr = asr
+    private init(recognizer: SpeechRecognizer, wordBoostModel: WordBoostModel?) {
+        self.recognizer = recognizer
         self.wordBoostModel = wordBoostModel
     }
 
-    /// Loads the packages installed by `ExpressModelStore`. The first load on
-    /// a Mac compiles them for the Neural Engine (about 10 s); macOS caches
-    /// the result, and later loads take a fraction of a second. Word Boost is
-    /// optional: without its folder Express transcribes unboosted.
+    /// Loads the packages installed by `ExpressModelStore` — either Cohere
+    /// Transcribe 2.0 Nano (`Express Core`) or Fluid Speech (`Express Lite` /
+    /// `Express Fluid`). Word Boost is optional: without its folder Express
+    /// transcribes unboosted.
     static func load(from folder: URL, wordBoostFolder: URL?) async throws -> ExpressTranscriber {
-        let models = try AsrModels.loadLocal(from: folder, version: ExpressEngine.modelVersion)
-        let asr = AsrManager()
-        try await asr.loadModels(models)
+        let recognizer: SpeechRecognizer
+        if CohereSpeechEngine.isCohereFolder(folder) {
+            recognizer = .cohere(try CohereSpeechEngine(modelDir: folder))
+        } else {
+            let models = try AsrModels.loadLocal(from: folder, version: ExpressEngine.modelVersion)
+            let asr = AsrManager()
+            try await asr.loadModels(models)
+            recognizer = .fluid(asr)
+        }
 
         var wordBoostModel: WordBoostModel?
         if let wordBoostFolder {
@@ -133,7 +153,17 @@ actor ExpressTranscriber: ExpressBackend {
         Logger.transcription.info(
             "Express model loaded from \(folder.path, privacy: .public) (Word Boost \(wordBoostModel == nil ? "off" : "ready"))"
         )
-        return ExpressTranscriber(asr: asr, wordBoostModel: wordBoostModel)
+        return ExpressTranscriber(recognizer: recognizer, wordBoostModel: wordBoostModel)
+    }
+
+    func setLanguage(_ language: String) async {
+        self.language = language
+    }
+
+    func warmUp() async {
+        if case .cohere(let cohere) = recognizer {
+            cohere.warmUp()
+        }
     }
 
     func setWordBoost(_ terms: [WordBoostTerm]) async -> Int {
@@ -225,16 +255,57 @@ actor ExpressTranscriber: ExpressBackend {
         if samples.count < Self.minimumSampleCount {
             samples.append(contentsOf: [Float](repeating: 0, count: Self.minimumSampleCount - samples.count))
         }
-        var decoderState = TdtDecoderState.make()
-        let result = try await asr.transcribe(samples, decoderState: &decoderState)
+        let wantsWordBoost = wordBoost != nil && wordBoostModel != nil
+        // For short Cohere dictations without prepared chunks, overlap Parakeet
+        // CTC 110M scoring with Cohere decoding so Word Boost adds ~2 ms instead of ~11 ms.
+        var precomputedScores: (logProbs: [[Float]], frameDuration: Double)?
+        let recognized: (text: String, tokenTimings: [TokenTiming])
+        if case .cohere(let cohere) = recognizer,
+           wantsWordBoost,
+           let model = wordBoostModel,
+           scoredChunks.isEmpty,
+           samples.count <= WordBoostChunks.chunkSampleCount {
+            let chunkRange = 0..<samples.count
+            let chunkSamples = samples
+            let ctcModels = model.ctcModels
+            let blankID = model.blankID
+            let activeLanguage = language
+            async let ctcTask: (logProbs: [[Float]], frameDuration: Double)? = try? await FastCtcLogProbs.compute(
+                for: chunkSamples[chunkRange],
+                models: ctcModels,
+                blankID: blankID
+            )
+            recognized = try cohere.transcribe(samples, language: activeLanguage, cleanMode: true, alignWords: true)
+            precomputedScores = await ctcTask
+        } else {
+            recognized = try await recognizeSpeech(samples, alignWords: wantsWordBoost)
+        }
         try Task.checkCancellation()
-        var text = result.text
+        var text = recognized.text
         lastSoundDecisions = []
-        if let wordBoost, let model = wordBoostModel, let timings = result.tokenTimings, !timings.isEmpty {
-            text = await boosted(text, timings: timings, samples: samples, session: wordBoost, model: model)
+        if let wordBoost, let model = wordBoostModel, !recognized.tokenTimings.isEmpty {
+            text = await boosted(
+                text,
+                timings: recognized.tokenTimings,
+                samples: samples,
+                session: wordBoost,
+                model: model,
+                precomputedScores: precomputedScores
+            )
         }
         try Task.checkCancellation()
         return Self.cleanedText(text)
+    }
+
+    private func recognizeSpeech(_ samples: [Float], alignWords: Bool) async throws -> (text: String, tokenTimings: [TokenTiming]) {
+        switch recognizer {
+        case .fluid(let asr):
+            var decoderState = TdtDecoderState.make()
+            let result = try await asr.transcribe(samples, decoderState: &decoderState)
+            return (result.text, result.tokenTimings ?? [])
+        case .cohere(let cohere):
+            return try cohere.transcribe(samples, language: language, cleanMode: true, alignWords: alignWords)
+        }
     }
 
     /// Applies the replacements FluidAudio's own rescorer would apply, minus
@@ -245,10 +316,16 @@ actor ExpressTranscriber: ExpressBackend {
         timings: [TokenTiming],
         samples: [Float],
         session: WordBoostSession,
-        model: WordBoostModel
+        model: WordBoostModel,
+        precomputedScores: (logProbs: [[Float]], frameDuration: Double)? = nil
     ) async -> String {
         do {
-            let scores = try await wordBoostScores(for: samples, model: model, session: session)
+            let scores: (logProbs: [[Float]], frameDuration: Double)
+            if let precomputedScores {
+                scores = precomputedScores
+            } else {
+                scores = try await wordBoostScores(for: samples, model: model, session: session)
+            }
             guard !scores.logProbs.isEmpty else { return text }
             let evidence = session.rescorer.ctcTokenEvaluateCandidates(
                 transcript: text,
@@ -429,9 +506,8 @@ actor ExpressTranscriber: ExpressBackend {
             guard !Task.isCancelled else { return false }
             guard var slowed = SlowListen.stretched(window, rate: rate) else { return false }
             if slowed.count < Self.minimumSampleCount { slowed += [Float](repeating: 0, count: Self.minimumSampleCount - slowed.count) }
-            var state = TdtDecoderState.make()
-            guard let result = try? await asr.transcribe(slowed, decoderState: &state) else { return false }
-            let slowedWords = SoundContrast.key(result.text)
+            guard let recognized = try? await recognizeSpeech(slowed, alignWords: false) else { return false }
+            let slowedWords = SoundContrast.key(recognized.text)
             transcribedByRate.append(slowedWords)
             if SoundAnchorJudge.slowListenHeard(
                 slowedWords, at: localRange, in: windowWords, heard: heard, term: term, spellings: spellings
@@ -453,9 +529,8 @@ actor ExpressTranscriber: ExpressBackend {
         if samples.count < Self.minimumSampleCount {
             samples += [Float](repeating: 0, count: Self.minimumSampleCount - samples.count)
         }
-        var decoderState = TdtDecoderState.make()
-        let result = try await asr.transcribe(samples, decoderState: &decoderState)
-        let words = SoundWord.words(fromTokens: (result.tokenTimings ?? []).map { ($0.token, $0.startTime, $0.endTime) })
+        let recognized = try await recognizeSpeech(samples, alignWords: true)
+        let words = SoundWord.words(fromTokens: recognized.tokenTimings.map { ($0.token, $0.startTime, $0.endTime) })
         let found = SoundContrast.occurrences(of: heard, in: words)
         guard !found.isEmpty else { return nil }
         let range = found[min(max(0, occurrence), found.count - 1)]
@@ -580,7 +655,9 @@ nonisolated enum FastCtcLogProbs {
             dataType: dataType
         )
         let lengthArray = try MLMultiArray(shape: [1], dataType: .int32)
-        lengthArray.dataPointer.assumingMemoryBound(to: Int32.self)[0] = Int32(clampedCount)
+        lengthArray.withUnsafeMutableBytes { ptr, _ in
+            ptr.bindMemory(to: Int32.self)[0] = Int32(clampedCount)
+        }
 
         let melInput = try MLDictionaryFeatureProvider(dictionary: [
             "audio": MLFeatureValue(multiArray: audioInput),
@@ -603,7 +680,9 @@ nonisolated enum FastCtcLogProbs {
         }
 
         let melLengthArray = try MLMultiArray(shape: [1], dataType: .int32)
-        melLengthArray.dataPointer.assumingMemoryBound(to: Int32.self)[0] = Int32(melLengthValue)
+        melLengthArray.withUnsafeMutableBytes { ptr, _ in
+            ptr.bindMemory(to: Int32.self)[0] = Int32(melLengthValue)
+        }
         var encoderDict: [String: MLFeatureValue] = [
             "melspectrogram_features": MLFeatureValue(multiArray: melFeatures),
             "mel_length": MLFeatureValue(multiArray: melLengthArray),
@@ -652,26 +731,29 @@ nonisolated enum FastCtcLogProbs {
 
         if lastStride == 1 && (dataType == .float16 || dataType == .float32) {
             let elemSize = dataType == .float16 ? MemoryLayout<UInt16>.stride : MemoryLayout<Float>.stride
-            memset(array.dataPointer, 0, maxSamples * elemSize)
-            if clampedCount > 0 {
-                audioSamples.withUnsafeBufferPointer { srcBuf in
-                    guard let srcBase = srcBuf.baseAddress else { return }
-                    if dataType == .float32 {
-                        memcpy(array.dataPointer, srcBase, clampedCount * MemoryLayout<Float>.stride)
-                    } else {
-                        var src = vImage_Buffer(
-                            data: UnsafeMutableRawPointer(mutating: srcBase),
-                            height: 1,
-                            width: vImagePixelCount(clampedCount),
-                            rowBytes: clampedCount * MemoryLayout<Float>.stride
-                        )
-                        var dst = vImage_Buffer(
-                            data: array.dataPointer,
-                            height: 1,
-                            width: vImagePixelCount(clampedCount),
-                            rowBytes: clampedCount * MemoryLayout<UInt16>.stride
-                        )
-                        vImageConvert_PlanarFtoPlanar16F(&src, &dst, vImage_Flags(kvImageNoFlags))
+            array.withUnsafeMutableBytes { dstRaw, _ in
+                guard let dstBase = dstRaw.baseAddress else { return }
+                memset(dstBase, 0, maxSamples * elemSize)
+                if clampedCount > 0 {
+                    audioSamples.withUnsafeBufferPointer { srcBuf in
+                        guard let srcBase = srcBuf.baseAddress else { return }
+                        if dataType == .float32 {
+                            memcpy(dstBase, srcBase, clampedCount * MemoryLayout<Float>.stride)
+                        } else {
+                            var src = vImage_Buffer(
+                                data: UnsafeMutableRawPointer(mutating: srcBase),
+                                height: 1,
+                                width: vImagePixelCount(clampedCount),
+                                rowBytes: clampedCount * MemoryLayout<Float>.stride
+                            )
+                            var dst = vImage_Buffer(
+                                data: dstBase,
+                                height: 1,
+                                width: vImagePixelCount(clampedCount),
+                                rowBytes: clampedCount * MemoryLayout<UInt16>.stride
+                            )
+                            vImageConvert_PlanarFtoPlanar16F(&src, &dst, vImage_Flags(kvImageNoFlags))
+                        }
                     }
                 }
             }
@@ -728,38 +810,42 @@ nonisolated enum FastCtcLogProbs {
         }
 
         // Convert the valid slice into a contiguous [clampedFrames, vocabSize] Float32 buffer.
+        // Use `withUnsafeBytes` so IOSurface-backed ANE MLMultiArray outputs are
+        // locked and synchronized before reading.
         var flat = [Float](repeating: 0, count: clampedFrames * vocabSize)
         let dataType = ctcOutput.dataType
-        let rawPtr = ctcOutput.dataPointer
 
         if vStride == 1 && (dataType == .float16 || dataType == .float32) {
-            flat.withUnsafeMutableBufferPointer { dstBuf in
-                guard let dstBase = dstBuf.baseAddress else { return }
-                if dataType == .float16 {
-                    var src = vImage_Buffer(
-                        data: rawPtr,
-                        height: vImagePixelCount(clampedFrames),
-                        width: vImagePixelCount(vocabSize),
-                        rowBytes: tStride * MemoryLayout<UInt16>.stride
-                    )
-                    var dst = vImage_Buffer(
-                        data: dstBase,
-                        height: vImagePixelCount(clampedFrames),
-                        width: vImagePixelCount(vocabSize),
-                        rowBytes: vocabSize * MemoryLayout<Float>.stride
-                    )
-                    vImageConvert_Planar16FtoPlanarF(&src, &dst, vImage_Flags(kvImageNoFlags))
-                } else {
-                    let srcFloat = rawPtr.assumingMemoryBound(to: Float.self)
-                    if tStride == vocabSize {
-                        memcpy(dstBase, srcFloat, clampedFrames * vocabSize * MemoryLayout<Float>.stride)
+            ctcOutput.withUnsafeBytes { rawBuf in
+                guard let rawBase = rawBuf.baseAddress else { return }
+                flat.withUnsafeMutableBufferPointer { dstBuf in
+                    guard let dstBase = dstBuf.baseAddress else { return }
+                    if dataType == .float16 {
+                        var src = vImage_Buffer(
+                            data: UnsafeMutableRawPointer(mutating: rawBase),
+                            height: vImagePixelCount(clampedFrames),
+                            width: vImagePixelCount(vocabSize),
+                            rowBytes: tStride * MemoryLayout<UInt16>.stride
+                        )
+                        var dst = vImage_Buffer(
+                            data: dstBase,
+                            height: vImagePixelCount(clampedFrames),
+                            width: vImagePixelCount(vocabSize),
+                            rowBytes: vocabSize * MemoryLayout<Float>.stride
+                        )
+                        vImageConvert_Planar16FtoPlanarF(&src, &dst, vImage_Flags(kvImageNoFlags))
                     } else {
-                        for t in 0..<clampedFrames {
-                            memcpy(
-                                dstBase + t * vocabSize,
-                                srcFloat + t * tStride,
-                                vocabSize * MemoryLayout<Float>.stride
-                            )
+                        let srcFloat = rawBase.assumingMemoryBound(to: Float.self)
+                        if tStride == vocabSize {
+                            memcpy(dstBase, srcFloat, clampedFrames * vocabSize * MemoryLayout<Float>.stride)
+                        } else {
+                            for t in 0..<clampedFrames {
+                                memcpy(
+                                    dstBase + t * vocabSize,
+                                    srcFloat + t * tStride,
+                                    vocabSize * MemoryLayout<Float>.stride
+                                )
+                            }
                         }
                     }
                 }
@@ -767,30 +853,33 @@ nonisolated enum FastCtcLogProbs {
         } else if tStride == 1 && (dataType == .float16 || dataType == .float32) {
             // [1, vocabSize, 1, timeSteps] -> convert [vocabSize, clampedFrames] then transpose.
             var transposed = [Float](repeating: 0, count: vocabSize * clampedFrames)
-            transposed.withUnsafeMutableBufferPointer { tmpBuf in
-                guard let tmpBase = tmpBuf.baseAddress else { return }
-                if dataType == .float16 {
-                    var src = vImage_Buffer(
-                        data: rawPtr,
-                        height: vImagePixelCount(vocabSize),
-                        width: vImagePixelCount(clampedFrames),
-                        rowBytes: vStride * MemoryLayout<UInt16>.stride
-                    )
-                    var dst = vImage_Buffer(
-                        data: tmpBase,
-                        height: vImagePixelCount(vocabSize),
-                        width: vImagePixelCount(clampedFrames),
-                        rowBytes: clampedFrames * MemoryLayout<Float>.stride
-                    )
-                    vImageConvert_Planar16FtoPlanarF(&src, &dst, vImage_Flags(kvImageNoFlags))
-                } else {
-                    let srcFloat = rawPtr.assumingMemoryBound(to: Float.self)
-                    for v in 0..<vocabSize {
-                        memcpy(
-                            tmpBase + v * clampedFrames,
-                            srcFloat + v * vStride,
-                            clampedFrames * MemoryLayout<Float>.stride
+            ctcOutput.withUnsafeBytes { rawBuf in
+                guard let rawBase = rawBuf.baseAddress else { return }
+                transposed.withUnsafeMutableBufferPointer { tmpBuf in
+                    guard let tmpBase = tmpBuf.baseAddress else { return }
+                    if dataType == .float16 {
+                        var src = vImage_Buffer(
+                            data: UnsafeMutableRawPointer(mutating: rawBase),
+                            height: vImagePixelCount(vocabSize),
+                            width: vImagePixelCount(clampedFrames),
+                            rowBytes: vStride * MemoryLayout<UInt16>.stride
                         )
+                        var dst = vImage_Buffer(
+                            data: tmpBase,
+                            height: vImagePixelCount(vocabSize),
+                            width: vImagePixelCount(clampedFrames),
+                            rowBytes: clampedFrames * MemoryLayout<Float>.stride
+                        )
+                        vImageConvert_Planar16FtoPlanarF(&src, &dst, vImage_Flags(kvImageNoFlags))
+                    } else {
+                        let srcFloat = rawBase.assumingMemoryBound(to: Float.self)
+                        for v in 0..<vocabSize {
+                            memcpy(
+                                tmpBase + v * clampedFrames,
+                                srcFloat + v * vStride,
+                                clampedFrames * MemoryLayout<Float>.stride
+                            )
+                        }
                     }
                 }
             }
@@ -799,12 +888,15 @@ nonisolated enum FastCtcLogProbs {
             // General strided Float16 fallback: gather UInt16 bits and convert in bulk
             // via vImage so this builds identically on both arm64 and x86_64 macOS.
             let totalCount = flat.count
-            let src16 = rawPtr.assumingMemoryBound(to: UInt16.self)
             var gathered = [UInt16](repeating: 0, count: totalCount)
-            for t in 0..<clampedFrames {
-                let rowOffset = t * vocabSize
-                for v in 0..<vocabSize {
-                    gathered[rowOffset + v] = src16[t * tStride + v * vStride]
+            ctcOutput.withUnsafeBytes { rawBuf in
+                guard let rawBase = rawBuf.baseAddress else { return }
+                let src16 = rawBase.assumingMemoryBound(to: UInt16.self)
+                for t in 0..<clampedFrames {
+                    let rowOffset = t * vocabSize
+                    for v in 0..<vocabSize {
+                        gathered[rowOffset + v] = src16[t * tStride + v * vStride]
+                    }
                 }
             }
             gathered.withUnsafeMutableBytes { srcBytes in
@@ -825,21 +917,26 @@ nonisolated enum FastCtcLogProbs {
                     vImageConvert_Planar16FtoPlanarF(&src, &dst, vImage_Flags(kvImageNoFlags))
                 }
             }
+        } else if dataType == .float32 {
+            ctcOutput.withUnsafeBytes { rawBuf in
+                guard let rawBase = rawBuf.baseAddress else { return }
+                let srcFloat = rawBase.assumingMemoryBound(to: Float.self)
+                for t in 0..<clampedFrames {
+                    let rowOffset = t * vocabSize
+                    for v in 0..<vocabSize {
+                        flat[rowOffset + v] = srcFloat[t * tStride + v * vStride]
+                    }
+                }
+            }
         } else {
-            // General strided fallback for Float32 or other MLMultiArray types.
+            // General strided fallback for other MLMultiArray types.
             for t in 0..<clampedFrames {
                 let rowOffset = t * vocabSize
                 for v in 0..<vocabSize {
-                    let elemIndex = t * tStride + v * vStride
-                    switch dataType {
-                    case .float32:
-                        flat[rowOffset + v] = rawPtr.assumingMemoryBound(to: Float.self)[elemIndex]
-                    default:
-                        let key: [NSNumber] = rank == 3
-                            ? [0, NSNumber(value: t), NSNumber(value: v)]
-                            : [0, NSNumber(value: v), 0, NSNumber(value: t)]
-                        flat[rowOffset + v] = ctcOutput[key].floatValue
-                    }
+                    let key: [NSNumber] = rank == 3
+                        ? [0, NSNumber(value: t), NSNumber(value: v)]
+                        : [0, NSNumber(value: v), 0, NSNumber(value: t)]
+                    flat[rowOffset + v] = ctcOutput[key].floatValue
                 }
             }
         }

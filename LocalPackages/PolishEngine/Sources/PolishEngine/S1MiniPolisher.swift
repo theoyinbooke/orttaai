@@ -49,6 +49,7 @@ public nonisolated enum ParagraphPolish {
     public static func polish(
         _ text: String,
         protecting protected: [String] = [],
+        hintedWords: [String] = [],
         deadline: ContinuousClock.Instant,
         generate: (_ paragraph: String, _ deadline: ContinuousClock.Instant) throws -> String?
     ) -> PolishOutcome {
@@ -74,7 +75,7 @@ public nonisolated enum ParagraphPolish {
                     continue
                 }
                 let ownWords = protected.filter { paragraph.contains($0) }
-                switch PolishChecker.check(answer, against: paragraph, protecting: ownWords) {
+                switch PolishChecker.check(answer, against: paragraph, protecting: ownWords, hintedWords: hintedWords) {
                 case .accepted(let text):
                     pieces.append(text)
                     polished += 1
@@ -91,15 +92,22 @@ public nonisolated enum ParagraphPolish {
     }
 }
 
-/// S1-mini loaded once and kept, one polish at a time.
+/// Built-in GGUF polisher (S1-mini or OrttaKey Polish Pro v3) loaded once and
+/// kept resident, one polish or edit at a time.
 public actor S1MiniPolisher {
     private let modelPath: String
     private let useGPU: Bool
+    public let promptSchema: PolishPrompt.Schema
     private var runner: LlamaRunner?
 
-    public init(modelPath: String, useGPU: Bool = true) {
+    public init(
+        modelPath: String,
+        useGPU: Bool = true,
+        promptSchema: PolishPrompt.Schema = .legacy
+    ) {
         self.modelPath = modelPath
         self.useGPU = useGPU
+        self.promptSchema = promptSchema
     }
 
     public var isLoaded: Bool { runner != nil }
@@ -111,7 +119,7 @@ public actor S1MiniPolisher {
         if runner != nil { return 0 }
         let loaded = try LlamaRunner(
             path: modelPath,
-            contextLength: useGPU ? 2_048 : 1_024,
+            contextLength: 1_024,
             useGPU: useGPU
         )
         runner = loaded
@@ -129,16 +137,58 @@ public actor S1MiniPolisher {
         .milliseconds(min(8_000, 1_000 + 6 * words))
     }
 
-    public func polish(_ text: String, protecting protected: [String] = [], deadline: ContinuousClock.Instant) throws -> PolishOutcome {
+    public func polish(
+        _ text: String,
+        protecting protected: [String] = [],
+        wordHints: [String] = [],
+        styling: String = "semi-formal",
+        deadline: ContinuousClock.Instant
+    ) throws -> PolishOutcome {
         try load()
         guard let runner else { throw LlamaRunner.Failure.contextFailed }
-        return ParagraphPolish.polish(text, protecting: protected, deadline: deadline) { paragraph, deadline in
+        let boundedHints = promptSchema == .v3 ? PolishPrompt.boundedHints(from: wordHints) : []
+        return ParagraphPolish.polish(
+            text,
+            protecting: protected,
+            hintedWords: boundedHints,
+            deadline: deadline
+        ) { paragraph, deadline in
+            let prompt = PolishPrompt.polishPrompt(
+                for: paragraph,
+                schema: promptSchema,
+                stylingRawValue: styling,
+                wordHints: boundedHints
+            )
             let output = try runner.generate(
-                prompt: S1MiniPrompt.prompt(for: paragraph),
+                prompt: prompt,
                 maxTokens: S1MiniPrompt.maxTokens(for: paragraph),
                 draftSource: paragraph
             ) { _ in ContinuousClock.now < deadline }
             return (output.cancelled || output.hitLimit) ? nil : output.text
         }
+    }
+
+    /// Runs OrttaKey Polish Pro v3's `[Task: edit]` mode on `selection` with
+    /// spoken `request`, returning raw model text or nil on timeout/limit.
+    public func edit(
+        selection: String,
+        request: String,
+        wordHints: [String] = [],
+        deadline: ContinuousClock.Instant
+    ) throws -> String? {
+        try load()
+        guard let runner else { throw LlamaRunner.Failure.contextFailed }
+        let prompt = PolishPrompt.v3EditChatPrompt(
+            selection: selection,
+            request: request,
+            wordHints: wordHints
+        )
+        let maxTokens = max(96, min(512, selection.count / 2 + 128))
+        let output = try runner.generate(
+            prompt: prompt,
+            maxTokens: maxTokens,
+            draftSource: selection
+        ) { _ in ContinuousClock.now < deadline }
+        return (output.cancelled || output.hitLimit) ? nil : output.text
     }
 }

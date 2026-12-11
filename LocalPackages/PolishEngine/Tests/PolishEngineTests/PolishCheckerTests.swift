@@ -71,4 +71,22 @@ struct PolishCheckerTests {
         #expect(PolishChecker.cleaned("```\nHello there.\n```", input: "hello there") == "Hello there.")
         #expect(PolishChecker.cleaned("It\u{2019}s fine.", input: "its fine") == "It's fine.")
     }
+
+    @Test("Passed [Words:] hints are whitelisted while unhinted invented names stay rejected")
+    func hintedWordsWhitelisted() {
+        let input = "we are testing this inside auto ai and orbit right now"
+        let resolved = "We are testing this inside Orttaai and Arhbit right now."
+        guard case .rejected(.inventedWords) = PolishChecker.check(resolved, against: input) else {
+            Issue.record("Without hints, new mid-sentence names must be rejected")
+            return
+        }
+        #expect(
+            PolishChecker.check(resolved, against: input, hintedWords: ["Orttaai", "Arhbit"]).text == resolved
+        )
+        let withUnhinted = "We are testing this inside Orttaai and AcmeCorp right now."
+        guard case .rejected(.inventedWords) = PolishChecker.check(withUnhinted, against: input, hintedWords: ["Orttaai", "Arhbit"]) else {
+            Issue.record("Unhinted invented names must still be rejected")
+            return
+        }
+    }
 }

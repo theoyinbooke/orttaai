@@ -90,8 +90,12 @@ public enum CoachJudgePrompt {
     public static func parse(_ reply: String) -> (answer: JudgeAnswer, confidence: Double)? {
         guard let start = reply.firstIndex(of: "{"), let end = reply.lastIndex(of: "}"), start < end,
               let data = String(reply[start...end]).data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let raw = (object["answer"] as? String)?.lowercased().trimmingCharacters(in: .whitespaces),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return parseEntry(object)
+    }
+
+    private static func parseEntry(_ object: [String: Any]) -> (answer: JudgeAnswer, confidence: Double)? {
+        guard let raw = (object["answer"] as? String)?.lowercased().trimmingCharacters(in: .whitespaces),
               let answer = JudgeAnswer(rawValue: raw) else { return nil }
         let confidence: Double
         if let number = object["confidence"] as? NSNumber {
@@ -102,6 +106,83 @@ public enum CoachJudgePrompt {
             confidence = 0.5
         }
         return (answer, confidence)
+    }
+
+    /// JSON schema for evaluating several independent yes/partly/no questions
+    /// against one piece of speech in a single model call.
+    public static func batchSchema(ids: [String]) -> String {
+        var uniqueIDs: [String] = []
+        var seen: Set<String> = []
+        for id in ids where seen.insert(id).inserted {
+            uniqueIDs.append(id)
+        }
+        let entrySchema: [String: Any] = [
+            "type": "object",
+            "properties": [
+                "answer": ["type": "string", "enum": ["yes", "partly", "no"]],
+                "confidence": ["type": "number", "minimum": 0, "maximum": 1],
+            ],
+            "required": ["answer", "confidence"],
+        ]
+        var properties: [String: Any] = [:]
+        for id in uniqueIDs {
+            properties[id] = entrySchema
+        }
+        let schema: [String: Any] = [
+            "type": "object",
+            "properties": properties,
+            "required": uniqueIDs,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: schema, options: [.sortedKeys]),
+              let json = String(data: data, encoding: .utf8) else {
+            return #"{"type":"object"}"#
+        }
+        return json
+    }
+
+    public static func batchPrompt(
+        questions: [(id: String, questionText: String)],
+        text: String,
+        context: String?
+    ) -> String {
+        var lines = [
+            "You judge several independent things about a short piece of speech that was dictated.",
+            "Answer each question strictly on its own. Partly means it does some of it.",
+            "",
+        ]
+        if let context, !context.isEmpty {
+            lines.append("What the speaker was asked to do: \(context)")
+            lines.append("")
+        }
+        lines.append("The speech, between the markers:")
+        lines.append("<<<")
+        lines.append(text)
+        lines.append(">>>")
+        lines.append("")
+        lines.append("Questions:")
+        for item in questions {
+            lines.append("- \(item.id): \(item.questionText)")
+        }
+        lines.append("")
+        lines.append(#"Reply with one JSON object keyed by question id, each value {"answer": "yes" | "partly" | "no", "confidence": a number from 0 to 1}."#)
+        return lines.joined(separator: "\n")
+    }
+
+    /// Parses a batched JSON response keyed by question id. Missing or
+    /// malformed keys are omitted so the caller can fall back per question.
+    public static func parseBatch(_ reply: String, ids: [String]) -> [String: (answer: JudgeAnswer, confidence: Double)] {
+        guard let start = reply.firstIndex(of: "{"), let end = reply.lastIndex(of: "}"), start < end,
+              let data = String(reply[start...end]).data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
+        }
+        var results: [String: (answer: JudgeAnswer, confidence: Double)] = [:]
+        for id in ids {
+            if let entry = root[id] as? [String: Any], let parsed = parseEntry(entry) {
+                results[id] = parsed
+            }
+        }
+        return results
     }
 }
 

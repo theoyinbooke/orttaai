@@ -8,6 +8,9 @@ import os
 nonisolated enum ExpressModelStoreError: LocalizedError, Equatable {
     case downloadFailed(file: String, status: Int)
     case verificationFailed(file: String)
+    case blockedByNetwork(file: String, host: String, detail: String)
+    case tlsFailure(host: String, detail: String)
+    case stalled(file: String, host: String)
 
     var errorDescription: String? {
         switch self {
@@ -15,6 +18,12 @@ nonisolated enum ExpressModelStoreError: LocalizedError, Equatable {
             return "Downloading \(file) failed (HTTP \(status))."
         case .verificationFailed(let file):
             return "\(file) did not match its published checksum, so it was not installed."
+        case .blockedByNetwork(let file, let host, let detail):
+            return "Couldn't download \(file) from \(host): \(detail). Check Wi-Fi sign-in, VPN, or corporate firewall rules for huggingface.co and *.hf.co."
+        case .tlsFailure(let host, let detail):
+            return "Secure connection to \(host) failed (\(detail)). On a managed Mac, your network proxy may be inspecting or blocking Hugging Face downloads."
+        case .stalled(let file, let host):
+            return "Download of \(file) from \(host) stalled after retrying. Check your connection or firewall rules for huggingface.co and *.hf.co, then try again — progress is saved."
         }
     }
 }
@@ -41,8 +50,41 @@ nonisolated struct ExpressModelPackage: Sendable, Equatable {
         files.reduce(0) { $0 + $1.size }
     }
 
+    /// Base URL for pinned file downloads. Honors `HF_ENDPOINT` (standard
+    /// Hugging Face mirror env var) or `huggingFaceMirrorURL` in UserDefaults
+    /// so managed enterprise Macs can route through an internal mirror.
     var sourceBase: URL {
-        URL(string: "https://huggingface.co/\(repository)/resolve/\(revision)/")!
+        Self.resolvedSourceBase(
+            repository: repository,
+            revision: revision,
+            environment: ProcessInfo.processInfo.environment,
+            defaults: .standard
+        )
+    }
+
+    static func resolvedSourceBase(
+        repository: String,
+        revision: String,
+        environment: [String: String],
+        defaults: UserDefaults
+    ) -> URL {
+        let rawHost = [
+            environment["HF_ENDPOINT"],
+            defaults.string(forKey: "huggingFaceMirrorURL"),
+        ]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        let baseString: String
+        if let rawHost,
+           let parsed = URL(string: rawHost),
+           let scheme = parsed.scheme?.lowercased(),
+           (scheme == "https" || scheme == "http"),
+           parsed.host != nil {
+            baseString = rawHost.hasSuffix("/") ? String(rawHost.dropLast()) : rawHost
+        } else {
+            baseString = "https://huggingface.co"
+        }
+        return URL(string: "\(baseString)/\(repository)/resolve/\(revision)/")!
     }
 }
 
@@ -88,7 +130,34 @@ nonisolated enum ExpressModelStore {
         ]
     )
 
-    /// Fluid Speech Pro, the optional Express Pro model: 0.63B parameters,
+    /// Cohere Transcribe 2.0 Nano (`Express Core`, default): 455.9M parameters,
+    /// 14 global languages + auto-detect, bucketed ANE INT8 encoder with built-in
+    /// 80 ms CTC and 10 ms word-boundary alignment heads + stateful MLState INT8
+    /// decoder, Apache 2.0.
+    static let speechCore = ExpressModelPackage(
+        name: "Cohere Transcribe 2.0 Nano",
+        repository: "theoyinbooke/cohere-transcribe-2.0-nano-coreml",
+        revision: "c46c7c0bc1f2343059325e719c4b62c8dc06c532",
+        files: [
+            file("CohereDecoder_int8.mlmodelc/analytics/coremldata.bin", 243, "5c086ff8b9d63e2d0f7d55313adce2b016ecbcc199df985da5a853854222a594"),
+            file("CohereDecoder_int8.mlmodelc/coremldata.bin", 1_774, "c4cf32635ed901152de678e57eaeaa60e183410fbc3e6491cbd35915fa8cdfca"),
+            file("CohereDecoder_int8.mlmodelc/metadata.json", 28_214, "ee4a67137505fdcb7d734e3fd41952714a228f9e4450aa400013ac2948a2800b"),
+            file("CohereDecoder_int8.mlmodelc/model.mil", 1_006_064, "eea53bf943582dfc6440fb96ee27f34aad128c90de72906709b9ae269023098a"),
+            file("CohereDecoder_int8.mlmodelc/weights/weight.bin", 75_785_688, "c4da5cd35950602667c01431d16cd0907b91da702a5a30527b06123373996abb"),
+            file("CohereEncoder_int8.mlmodelc/analytics/coremldata.bin", 243, "6f9f5f90d9823211c8053a0e72b18af0346f3beb54eccab6ce1510ba3a72db73"),
+            file("CohereEncoder_int8.mlmodelc/coremldata.bin", 778, "282715d0b4bd7ad2f19777ddc46d2513e5d588570e8bea16e6a8bdd2c6c41bf3"),
+            file("CohereEncoder_int8.mlmodelc/metadata.json", 14_468, "35ba90af83d6f8ad17477bea52a7c8d4e9af764534303868d1976bfafecc2cd8"),
+            file("CohereEncoder_int8.mlmodelc/model.mil", 3_222_269, "4babeeda678a299d82c88994d24a7b4e709c5f7990a292348d8a3ca48a78305d"),
+            file("CohereEncoder_int8.mlmodelc/weights/weight.bin", 381_983_808, "d51ad3ffc3bc9c2ce016c9f78fc29e55fe3f3b3ef709ca17571462dbab5a5f05"),
+            file("README.md", 2_071, "3c1c8c1b85cab5ebc477aaea99927def0f98346fabd468445c8cb4aa761279b3"),
+            file("alignment_vocab.json", 243_609, "31891bfa1fc5ac96a42eb3e32645a06260bd56aa504f04ed2765cac16988569a"),
+            file("cohere_manifest.json", 682, "4b1ac277c40abc222e6a4831756ac3aa053024240beffa978b2d77788044b5e3"),
+            file("mel_filters_128x257_f32.bin", 131_584, "bce5ec5f194a5913f6508cee5a85512e7bad2352db8fc28f5c6ff75af8b09137"),
+            file("vocab.json", 305_745, "6789f3c260661ac352b06d88c68430256bb85d9f0a9e09ae94f016dd9d36b455"),
+        ]
+    )
+
+    /// Fluid Speech Pro, the optional Express Fluid model: 0.63B parameters,
     /// 25 languages, the encoder in 8-bit weights. Same files and contract as
     /// Mini, so it loads the same way. The revision benchmarked in
     /// gauntlet/asr_eval/fluid_speech_pro_comparison.json (2026-11-13).
@@ -166,6 +235,20 @@ nonisolated enum ExpressModelStore {
         ]
     )
 
+    /// OrttaKey Polish Pro v3: Qwen3-0.6B 28L pruned to 32k vocab (473M params,
+    /// Q4_K_M with in-domain imatrix, 291 MB), fine-tuned for dictation polish
+    /// and voice edits with `[Words:]` personal vocabulary hints. Run
+    /// in-process by PolishEngine on Metal GPU.
+    static let polishProV3 = ExpressModelPackage(
+        name: "OrttaKey Polish Pro v3",
+        repository: "theoyinbooke/orttakey-polish-pro-GGUF",
+        revision: "0edce449469e73134d128a5a61271a631f768d7e",
+        files: [
+            file("orttakey-polish-pro-v3-q4_k_m.gguf", 291_122_848, "e58b6eb7c2f2cb9a27ad83b7483d2a4cde373229b8db40518e2f24abe33a5fe7"),
+            file("README.md", 2_094, "01f4a0487d2c3ec2fbed923334f1772c6c6442353507155c754c59ab261e262c"),
+        ]
+    )
+
     /// Silero VAD, which tells hands-free dictation when you've stopped
     /// talking (HandsFreeAutoStopPolicy). About 1 MB, for every engine, not
     /// only Express. The model card carries its MIT licence.
@@ -183,17 +266,18 @@ nonisolated enum ExpressModelStore {
         ]
     )
 
-    /// Mini's packages: what turning Express on downloads by default.
-    static let packages = packages(for: .mini)
+    /// Default Express model's packages (`Express Core` + Word Boost).
+    static let packages = packages(for: .defaultModel)
 
-    /// Everything turning Express on downloads with Mini.
+    /// Everything turning Express on downloads by default.
     static var totalBytes: Int64 {
-        totalBytes(for: .mini)
+        totalBytes(for: .defaultModel)
     }
 
     static func speech(for model: ExpressModel) -> ExpressModelPackage {
         switch model {
         case .mini: return speech
+        case .core: return speechCore
         case .pro: return speechPro
         }
     }
@@ -207,8 +291,8 @@ nonisolated enum ExpressModelStore {
         packages(for: model).reduce(0) { $0 + $1.totalBytes }
     }
 
-    /// Every Express package, both speech models included.
-    static let allPackages = [speech, speechPro, wordBoost]
+    /// Every Express package, all three speech models included.
+    static let allPackages = [speech, speechCore, speechPro, wordBoost]
 
     /// `<storage base>/models/<owner>/<name>`, e.g.
     /// `models/FluidVoice-Labs/fluid-speech-mini-coreml`.
@@ -237,7 +321,7 @@ nonisolated enum ExpressModelStore {
     /// across all of them.
     @concurrent
     static func installMissing(
-        for model: ExpressModel = .mini,
+        for model: ExpressModel = .defaultModel,
         into storageBase: URL,
         progress: @escaping @Sendable (Double) -> Void
     ) async throws {
@@ -254,11 +338,25 @@ nonisolated enum ExpressModelStore {
         progress(1)
     }
 
-    /// Downloads one package's pinned revision into a staging folder beside
-    /// the final one, verifies every file, then moves the folder into place. A
-    /// failed or cancelled install leaves no partial package behind.
-    /// `@concurrent` keeps the downloading and hashing off the caller's actor
-    /// (Settings calls it from the main actor).
+    /// Deterministic resumable staging folder beside `destination` for `package`.
+    static func stagingFolder(for package: ExpressModelPackage, in storageBase: URL) -> URL {
+        let destination = folder(for: package, in: storageBase)
+        let revTag = String(package.revision.prefix(12))
+        return destination
+            .deletingLastPathComponent()
+            .appendingPathComponent(".\(destination.lastPathComponent).partial-\(revTag)", isDirectory: true)
+    }
+
+    /// Downloads one package's pinned revision into a resumable staging folder
+    /// beside the final one, verifies every file, then atomically moves the
+    /// folder into place.
+    ///
+    /// - Reuses one `URLSession` across all files (no repeated TLS/proxy handshakes).
+    /// - Disables HTTP/3 (QUIC) to avoid UDP-443 blackholing on managed corporate firewalls.
+    /// - Streams directly into `.part` files on the target volume with HTTP `Range`
+    ///   resume + stall detection + automatic retries, so interrupted large downloads
+    ///   (613 MB Fluid Pro / 291 MB Polish Pro v3) pick up where they left off.
+    /// - Removes the staging folder on checksum mismatch or successful install.
     @concurrent
     static func install(
         _ package: ExpressModelPackage,
@@ -270,25 +368,48 @@ nonisolated enum ExpressModelStore {
         let destination = folder(for: package, in: storageBase)
         let parent = destination.deletingLastPathComponent()
         try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
-        let staging = parent.appendingPathComponent(".\(destination.lastPathComponent).partial-\(UUID().uuidString)")
+        let staging = stagingFolder(for: package, in: storageBase)
         try fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
-        defer { try? fileManager.removeItem(at: staging) }
 
         let source = sourceBase ?? package.sourceBase
-        let total = Double(package.totalBytes)
+        let total = Double(max(package.totalBytes, 1))
+        let downloader = ExpressFileDownloader()
+        defer { downloader.invalidate() }
+
         var completed: Int64 = 0
-        progress(0)
+        // Credit files already verified in a previous resumable attempt first
+        // so the progress bar immediately reflects resumed work.
+        var verifiedPaths: Set<String> = []
+        for file in package.files {
+            let target = staging.appendingPathComponent(file.localPath)
+            if verify(target, size: file.size, sha256: file.sha256) {
+                verifiedPaths.insert(file.localPath)
+                completed += file.size
+            }
+        }
+        progress(min(1, Double(completed) / total))
+
         for file in package.files {
             try Task.checkCancellation()
+            if verifiedPaths.contains(file.localPath) {
+                continue
+            }
             let target = staging.appendingPathComponent(file.localPath)
             try fileManager.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             let base = completed
-            try await ExpressFileDownload.fetch(
-                source.appendingPathComponent(file.remotePath),
+            let fileURL = source.appendingPathComponent(file.remotePath)
+            try await downloader.fetchWithRetry(
+                fileURL,
                 to: target,
-                onBytes: { written in progress(min(1, Double(base + written) / total)) }
+                expectedSize: file.size,
+                fileLabel: file.remotePath,
+                onBytes: { written in
+                    let clamped = min(written, file.size)
+                    progress(min(1, Double(base + clamped) / total))
+                }
             )
             guard verify(target, size: file.size, sha256: file.sha256) else {
+                try? fileManager.removeItem(at: staging)
                 throw ExpressModelStoreError.verificationFailed(file: file.remotePath)
             }
             completed += file.size
@@ -302,13 +423,20 @@ nonisolated enum ExpressModelStore {
         Logger.model.info("\(package.name, privacy: .public) installed at \(destination.path, privacy: .public)")
     }
 
-    /// Removes every Express package, Mini and Pro.
+    /// Removes every Express package (Lite, Core, Fluid, Word Boost) and any
+    /// leftover resumable `.partial-*` staging folders.
     @concurrent
     static func remove(from storageBase: URL) async throws {
+        let fileManager = FileManager.default
         for package in allPackages {
             let folder = folder(for: package, in: storageBase)
-            guard FileManager.default.fileExists(atPath: folder.path) else { continue }
-            try FileManager.default.removeItem(at: folder)
+            if fileManager.fileExists(atPath: folder.path) {
+                try fileManager.removeItem(at: folder)
+            }
+            let staging = stagingFolder(for: package, in: storageBase)
+            if fileManager.fileExists(atPath: staging.path) {
+                try? fileManager.removeItem(at: staging)
+            }
         }
     }
 
@@ -336,67 +464,494 @@ nonisolated enum ExpressModelStore {
     }
 }
 
-/// One file download with byte progress. A per-download session with its own
-/// delegate: the file must be moved out of the temporary location before the
-/// delegate callback returns, which the async `download(from:)` API hides.
-nonisolated private final class ExpressFileDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-    private let destination: URL
-    private let onBytes: @Sendable (Int64) -> Void
-    private var continuation: CheckedContinuation<Void, Error>?
-    private var moveError: Error?
+/// Managed-network-resilient file downloader shared across all files in one
+/// package install:
+/// - Single `ephemeral` `URLSession` (inherits macOS/MDM system proxy settings,
+///   no URLCache disk thrashing, `waitsForConnectivity = false`, 30s request timeout).
+/// - Forces HTTP/2 over TCP (`assumesHTTP3Capable = false`) to avoid silent
+///   UDP-443 QUIC blackholing on corporate firewalls (Zscaler, Netskope, etc.).
+/// - Streams directly to `<destination>.part` on the target volume with HTTP
+///   `Range` resume, active stall watchdog, captive-portal HTML detection, and
+///   lock-protected continuation state so cancellation can never race or hang.
+nonisolated final class ExpressFileDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    static let defaultMaxAttempts = 4
+    static let defaultStallTimeout: TimeInterval = 25
 
-    private init(destination: URL, onBytes: @escaping @Sendable (Int64) -> Void) {
-        self.destination = destination
-        self.onBytes = onBytes
+    private struct Transfer {
+        let partURL: URL
+        let destination: URL
+        let fileLabel: String
+        let expectedSize: Int64
+        let onBytes: @Sendable (Int64) -> Void
+        var requestedOffset: Int64
+        var writtenBytes: Int64
+        var fileHandle: FileHandle?
+        var lastProgressAt: Date
+        var activeHost: String
+        var terminalError: Error?
+        var stalled: Bool = false
+        var continuation: CheckedContinuation<Void, Error>?
+        var completed: Result<Void, Error>?
     }
 
-    static func fetch(_ source: URL, to destination: URL, onBytes: @escaping @Sendable (Int64) -> Void) async throws {
-        let download = ExpressFileDownload(destination: destination, onBytes: onBytes)
-        let session = URLSession(configuration: .default, delegate: download, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-        let task = session.downloadTask(with: source)
+    private let lock = OSAllocatedUnfairLock<[Int: Transfer]>(initialState: [:])
+    private let stallTimeout: TimeInterval
+    private let maxAttempts: Int
+    private var session: URLSession!
+
+    init(
+        configuration: URLSessionConfiguration? = nil,
+        stallTimeout: TimeInterval = ExpressFileDownloader.defaultStallTimeout,
+        maxAttempts: Int = ExpressFileDownloader.defaultMaxAttempts
+    ) {
+        self.stallTimeout = stallTimeout
+        self.maxAttempts = max(1, maxAttempts)
+        super.init()
+        let config = configuration ?? Self.makeSessionConfiguration()
+        self.session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    }
+
+    static func makeSessionConfiguration() -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.waitsForConnectivity = false
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 3_600
+        config.httpMaximumConnectionsPerHost = 4
+        config.httpShouldSetCookies = false
+        config.httpAdditionalHeaders = [
+            "User-Agent": "Orttaai/1.0 (macOS)",
+        ]
+        return config
+    }
+
+    func invalidate() {
+        session.finishTasksAndInvalidate()
+    }
+
+    func fetchWithRetry(
+        _ source: URL,
+        to destination: URL,
+        expectedSize: Int64,
+        fileLabel: String,
+        onBytes: @escaping @Sendable (Int64) -> Void
+    ) async throws {
+        if source.isFileURL {
+            try copyLocalFile(source, to: destination, onBytes: onBytes)
+            return
+        }
+
+        let partURL = destination.appendingPathExtension("part")
+        var lastError: Error?
+
+        for attempt in 1...maxAttempts {
+            try Task.checkCancellation()
+            let existingSize = Self.fileSize(at: partURL)
+            if existingSize > expectedSize {
+                try? FileManager.default.removeItem(at: partURL)
+            } else if existingSize == expectedSize, expectedSize > 0 {
+                try? FileManager.default.removeItem(at: destination)
+                try FileManager.default.moveItem(at: partURL, to: destination)
+                onBytes(expectedSize)
+                return
+            }
+
+            let offset = Self.fileSize(at: partURL)
+            if offset > 0 {
+                onBytes(offset)
+            }
+
+            do {
+                try await fetchOnce(
+                    source,
+                    partURL: partURL,
+                    to: destination,
+                    offset: offset,
+                    expectedSize: expectedSize,
+                    fileLabel: fileLabel,
+                    onBytes: onBytes
+                )
+                return
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                let classified = Self.classify(error: error, fileLabel: fileLabel, host: source.host ?? "huggingface.co")
+                lastError = classified
+                guard attempt < maxAttempts, Self.isRetryable(classified) else {
+                    throw classified
+                }
+                let delaySeconds = min(8.0, pow(2.0, Double(attempt - 1)))
+                Logger.model.warning(
+                    "Download attempt \(attempt, privacy: .public)/\(self.maxAttempts, privacy: .public) for \(fileLabel, privacy: .public) failed (\(classified.localizedDescription, privacy: .public)); retrying in \(Int(delaySeconds), privacy: .public)s"
+                )
+                try await Task.sleep(for: .seconds(delaySeconds))
+            }
+        }
+
+        throw lastError ?? ExpressModelStoreError.stalled(file: fileLabel, host: source.host ?? "huggingface.co")
+    }
+
+    private func copyLocalFile(
+        _ source: URL,
+        to destination: URL,
+        onBytes: @escaping @Sendable (Int64) -> Void
+    ) throws {
+        let fileManager = FileManager.default
+        try? fileManager.removeItem(at: destination)
+        try fileManager.copyItem(at: source, to: destination)
+        onBytes(Self.fileSize(at: destination))
+    }
+
+    private func fetchOnce(
+        _ source: URL,
+        partURL: URL,
+        to destination: URL,
+        offset: Int64,
+        expectedSize: Int64,
+        fileLabel: String,
+        onBytes: @escaping @Sendable (Int64) -> Void
+    ) async throws {
+        var request = URLRequest(url: source)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 30
+        request.assumesHTTP3Capable = false
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if offset > 0 {
+            request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
+        }
+
+        let task = session.dataTask(with: request)
+        let id = task.taskIdentifier
+        let initialHost = source.host ?? "huggingface.co"
+
+        lock.withLock {
+            $0[id] = Transfer(
+                partURL: partURL,
+                destination: destination,
+                fileLabel: fileLabel,
+                expectedSize: expectedSize,
+                onBytes: onBytes,
+                requestedOffset: offset,
+                writtenBytes: offset,
+                fileHandle: nil,
+                lastProgressAt: Date(),
+                activeHost: initialHost
+            )
+        }
+
+        let watchdog = Task { [weak self] in
+            guard let self else { return }
+            let pollInterval = min(2.0, max(0.05, self.stallTimeout / 4.0))
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(pollInterval))
+                guard !Task.isCancelled else { return }
+                let shouldCancel: Bool = self.lock.withLock { map in
+                    guard var transfer = map[id], transfer.completed == nil else { return false }
+                    if Date().timeIntervalSince(transfer.lastProgressAt) >= self.stallTimeout {
+                        transfer.stalled = true
+                        transfer.terminalError = ExpressModelStoreError.stalled(
+                            file: transfer.fileLabel,
+                            host: transfer.activeHost
+                        )
+                        map[id] = transfer
+                        return true
+                    }
+                    return false
+                }
+                if shouldCancel {
+                    task.cancel()
+                    return
+                }
+            }
+        }
+        defer { watchdog.cancel() }
+
         try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                download.continuation = continuation
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let earlyResult: Result<Void, Error>? = lock.withLock { map in
+                    guard var transfer = map[id] else { return .failure(CancellationError()) }
+                    if let completed = transfer.completed {
+                        map.removeValue(forKey: id)
+                        return completed
+                    }
+                    transfer.continuation = continuation
+                    map[id] = transfer
+                    return nil
+                }
+                if let earlyResult {
+                    continuation.resume(with: earlyResult)
+                    return
+                }
                 task.resume()
             }
         } onCancel: {
             task.cancel()
+            let cont: CheckedContinuation<Void, Error>? = lock.withLock { map in
+                guard var transfer = map[id] else { return nil }
+                try? transfer.fileHandle?.close()
+                transfer.fileHandle = nil
+                if let c = transfer.continuation {
+                    map.removeValue(forKey: id)
+                    return c
+                }
+                transfer.completed = .failure(CancellationError())
+                map[id] = transfer
+                return nil
+            }
+            cont?.resume(throwing: CancellationError())
         }
+    }
+
+    // MARK: - URLSessionDataDelegate
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        var updated = request
+        updated.assumesHTTP3Capable = false
+        updated.cachePolicy = .reloadIgnoringLocalCacheData
+        updated.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        let id = task.taskIdentifier
+        let offset: Int64? = lock.withLock { map in
+            guard var transfer = map[id] else { return nil }
+            if let host = request.url?.host, !host.isEmpty {
+                transfer.activeHost = host
+            }
+            transfer.lastProgressAt = Date()
+            map[id] = transfer
+            return transfer.requestedOffset
+        }
+        if let offset, offset > 0 {
+            updated.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
+        }
+        completionHandler(updated)
     }
 
     func urlSession(
         _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didWriteData bytesWritten: Int64,
-        totalBytesWritten: Int64,
-        totalBytesExpectedToWrite: Int64
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
-        onBytes(totalBytesWritten)
+        let id = dataTask.taskIdentifier
+        let responseHost = response.url?.host ?? dataTask.originalRequest?.url?.host ?? "huggingface.co"
+
+        let disposition: URLSession.ResponseDisposition = lock.withLock { map in
+            guard var transfer = map[id] else { return .cancel }
+            transfer.activeHost = responseHost
+            transfer.lastProgressAt = Date()
+
+            if let http = response as? HTTPURLResponse {
+                let status = http.statusCode
+                if status == 407 {
+                    transfer.terminalError = ExpressModelStoreError.blockedByNetwork(
+                        file: transfer.fileLabel,
+                        host: responseHost,
+                        detail: "Proxy authentication required (HTTP 407)"
+                    )
+                    map[id] = transfer
+                    return .cancel
+                }
+                if status == 403 {
+                    transfer.terminalError = ExpressModelStoreError.blockedByNetwork(
+                        file: transfer.fileLabel,
+                        host: responseHost,
+                        detail: "Access denied by firewall or proxy (HTTP 403)"
+                    )
+                    map[id] = transfer
+                    return .cancel
+                }
+                if status == 416 {
+                    // Requested range past EOF (e.g. corrupt/oversized .part) — reset .part and fail to trigger retry.
+                    try? FileManager.default.removeItem(at: transfer.partURL)
+                    transfer.terminalError = ExpressModelStoreError.downloadFailed(
+                        file: transfer.fileLabel,
+                        status: status
+                    )
+                    map[id] = transfer
+                    return .cancel
+                }
+                guard status == 200 || status == 206 else {
+                    transfer.terminalError = ExpressModelStoreError.downloadFailed(
+                        file: transfer.fileLabel,
+                        status: status
+                    )
+                    map[id] = transfer
+                    return .cancel
+                }
+                let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                let expectsHTML = transfer.fileLabel.lowercased().hasSuffix(".html")
+                    || transfer.fileLabel.lowercased().hasSuffix(".htm")
+                if !expectsHTML && contentType.contains("text/html") {
+                    transfer.terminalError = ExpressModelStoreError.blockedByNetwork(
+                        file: transfer.fileLabel,
+                        host: responseHost,
+                        detail: "Network returned a web page instead of the model file (Wi-Fi sign-in or firewall block)"
+                    )
+                    map[id] = transfer
+                    return .cancel
+                }
+
+                // If we asked for a Range offset but the server/proxy returned
+                // 200 OK instead of 206 Partial Content, restart from byte 0.
+                let append = (status == 206 && transfer.requestedOffset > 0)
+                do {
+                    if !append || !FileManager.default.fileExists(atPath: transfer.partURL.path) {
+                        FileManager.default.createFile(atPath: transfer.partURL.path, contents: nil)
+                        transfer.writtenBytes = 0
+                    }
+                    let handle = try FileHandle(forWritingTo: transfer.partURL)
+                    if append {
+                        try handle.seekToEnd()
+                    } else {
+                        try handle.truncate(atOffset: 0)
+                    }
+                    transfer.fileHandle = handle
+                } catch {
+                    transfer.terminalError = error
+                    map[id] = transfer
+                    return .cancel
+                }
+            } else {
+                do {
+                    FileManager.default.createFile(atPath: transfer.partURL.path, contents: nil)
+                    let handle = try FileHandle(forWritingTo: transfer.partURL)
+                    try handle.truncate(atOffset: 0)
+                    transfer.writtenBytes = 0
+                    transfer.fileHandle = handle
+                } catch {
+                    transfer.terminalError = error
+                    map[id] = transfer
+                    return .cancel
+                }
+            }
+
+            map[id] = transfer
+            return .allow
+        }
+
+        completionHandler(disposition)
     }
 
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        if let http = downloadTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            moveError = ExpressModelStoreError.downloadFailed(
-                file: downloadTask.originalRequest?.url?.lastPathComponent ?? "file",
-                status: http.statusCode
-            )
-            return
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let id = dataTask.taskIdentifier
+        let progressUpdate: ((@Sendable (Int64) -> Void), Int64)? = lock.withLock { map in
+            guard var transfer = map[id], let handle = transfer.fileHandle else { return nil }
+            do {
+                try handle.write(contentsOf: data)
+                transfer.writtenBytes += Int64(data.count)
+                transfer.lastProgressAt = Date()
+                map[id] = transfer
+                return (transfer.onBytes, transfer.writtenBytes)
+            } catch {
+                transfer.terminalError = error
+                map[id] = transfer
+                dataTask.cancel()
+                return nil
+            }
         }
-        do {
-            try? FileManager.default.removeItem(at: destination)
-            try FileManager.default.moveItem(at: location, to: destination)
-        } catch {
-            moveError = error
+        if let (onBytes, written) = progressUpdate {
+            onBytes(written)
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let error = error ?? moveError {
-            continuation?.resume(throwing: error)
-        } else {
-            continuation?.resume()
+        let id = task.taskIdentifier
+        let outcome: (CheckedContinuation<Void, Error>?, Result<Void, Error>)? = lock.withLock { map in
+            guard var transfer = map[id] else { return nil }
+            try? transfer.fileHandle?.close()
+            transfer.fileHandle = nil
+
+            let result: Result<Void, Error>
+            if let terminal = transfer.terminalError {
+                result = .failure(terminal)
+            } else if let error {
+                result = .failure(Self.classify(error: error, fileLabel: transfer.fileLabel, host: transfer.activeHost))
+            } else {
+                do {
+                    try? FileManager.default.removeItem(at: transfer.destination)
+                    try FileManager.default.moveItem(at: transfer.partURL, to: transfer.destination)
+                    result = .success(())
+                } catch {
+                    result = .failure(error)
+                }
+            }
+
+            if let cont = transfer.continuation {
+                map.removeValue(forKey: id)
+                return (cont, result)
+            }
+            transfer.completed = result
+            map[id] = transfer
+            return (nil, result)
         }
-        continuation = nil
+        if let (cont, result) = outcome, let cont {
+            cont.resume(with: result)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private static func fileSize(at url: URL) -> Int64 {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+    }
+
+    static func classify(error: Error, fileLabel: String, host: String) -> Error {
+        if error is ExpressModelStoreError || error is CancellationError {
+            return error
+        }
+        let nsError = error as NSError
+        guard nsError.domain == NSURLErrorDomain else { return error }
+        switch nsError.code {
+        case NSURLErrorTimedOut:
+            return ExpressModelStoreError.stalled(file: fileLabel, host: host)
+        case NSURLErrorServerCertificateUntrusted,
+             NSURLErrorServerCertificateHasBadDate,
+             NSURLErrorServerCertificateNotYetValid,
+             NSURLErrorServerCertificateHasUnknownRoot,
+             NSURLErrorClientCertificateRejected,
+             NSURLErrorClientCertificateRequired,
+             NSURLErrorSecureConnectionFailed:
+            return ExpressModelStoreError.tlsFailure(host: host, detail: nsError.localizedDescription)
+        case NSURLErrorCancelled:
+            return CancellationError()
+        default:
+            return error
+        }
+    }
+
+    static func isRetryable(_ error: Error) -> Bool {
+        if let storeError = error as? ExpressModelStoreError {
+            switch storeError {
+            case .stalled:
+                return true
+            case .downloadFailed(_, let status):
+                return status == 408 || status == 416 || status == 429 || (500..<600).contains(status)
+            case .blockedByNetwork, .tlsFailure, .verificationFailed:
+                return false
+            }
+        }
+        let nsError = error as NSError
+        guard nsError.domain == NSURLErrorDomain else { return false }
+        switch nsError.code {
+        case NSURLErrorTimedOut,
+             NSURLErrorCannotFindHost,
+             NSURLErrorCannotConnectToHost,
+             NSURLErrorNetworkConnectionLost,
+             NSURLErrorDNSLookupFailed,
+             NSURLErrorNotConnectedToInternet,
+             NSURLErrorResourceUnavailable,
+             NSURLErrorInternationalRoamingOff,
+             NSURLErrorDataNotAllowed:
+            return true
+        default:
+            return false
+        }
     }
 }

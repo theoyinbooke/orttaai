@@ -39,6 +39,26 @@ nonisolated enum WhatsNewCatalog {
     static let maxDetailLength = 140
 
     static let releases: [WhatsNewRelease] = [
+        WhatsNewRelease(version: "1.24.0", items: [
+            WhatsNewItem(
+                id: "1.24.0-polish-pro-v3",
+                title: "OrttaKey Polish Pro v3",
+                detail: "Our 291 MB custom polish model cleans dictation, respects your Words, and handles voice edits on your GPU — faster in 40% less space.",
+                art: .symbol("sparkles")
+            ),
+            WhatsNewItem(
+                id: "1.24.0-express-core",
+                title: "Express Core in 14 languages",
+                detail: "Cohere Transcribe 2.0 Nano is now the default Express engine with auto language detection and higher accuracy across 14 global languages.",
+                art: .symbol("bolt.fill")
+            ),
+            WhatsNewItem(
+                id: "1.24.0-resilient-downloads",
+                title: "Steadier model downloads",
+                detail: "Downloads now resume where they left off, recover from stalled Wi-Fi or corporate proxies, and let you cancel or retry anytime.",
+                art: .updates
+            ),
+        ]),
         WhatsNewRelease(version: "1.23.1", items: [
             WhatsNewItem(
                 id: "1.23.1-faster-finish",

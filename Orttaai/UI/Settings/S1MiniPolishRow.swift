@@ -3,53 +3,86 @@
 
 import SwiftUI
 
-/// Settings > Model > AI Features > Text Polish, when S1-mini is the engine:
-/// its download, whether it's loaded, and the credit its licence asks for.
+/// Settings > Model > AI Features > Text Polish, when a built-in GGUF model
+/// (`OrttaKey Polish Pro v3` or `S1-mini`) is the engine: its direct
+/// Hugging Face download, whether it's loaded, and its license note.
 struct S1MiniPolishRow: View {
     let controller: S1MiniPolishController
+    let model: BuiltInPolishModel
 
-    private static let downloadSizeText = ByteCountFormatter.string(
-        fromByteCount: ExpressModelStore.s1Mini.totalBytes,
-        countStyle: .file
-    )
+    init(controller: S1MiniPolishController, model: BuiltInPolishModel = .polishProV3) {
+        self.controller = controller
+        self.model = model
+    }
+
+    private var downloadSizeText: String {
+        ByteCountFormatter.string(
+            fromByteCount: model.package.totalBytes,
+            countStyle: .file
+        )
+    }
+
+    private var modelStatus: S1MiniStatus {
+        controller.status(for: model)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.xs) {
             SettingsRow(
-                title: "S1-mini",
-                info: "A 0.6B model trained only to clean up dictation: it removes fillers, resolves self-corrections, punctuates and writes lists, without rewriting what you said. Downloaded once, \(Self.downloadSizeText)."
+                title: model.displayName,
+                info: "\(model.shortDescription) Downloaded once, \(downloadSizeText)."
             ) {
                 accessory
             }
 
-            if case .downloading(let progress) = controller.status {
-                ProgressView(value: progress) {
-                    Text("Downloading S1-mini… \(Int(progress * 100))%")
-                        .font(.Orttaai.caption)
-                        .foregroundStyle(Color.Orttaai.textSecondary)
+            if case .downloading(let progress) = modelStatus {
+                let totalBytes = model.package.totalBytes
+                let downloadedText = ByteCountFormatter.string(
+                    fromByteCount: Int64((Double(totalBytes) * max(0, min(progress, 1))).rounded()),
+                    countStyle: .file
+                )
+                let label = progress < 0.005
+                    ? "Connecting to download \(model.displayName)…"
+                    : "Downloading \(model.displayName)… \(downloadedText) of \(downloadSizeText) (\(Int(progress * 100))%)"
+                HStack(alignment: .center, spacing: Spacing.sm) {
+                    ProgressView(value: max(0, min(progress, 1))) {
+                        Text(label)
+                            .font(.Orttaai.caption)
+                            .foregroundStyle(Color.Orttaai.textSecondary)
+                    }
+                    .tint(Color.Orttaai.accent)
+
+                    Button("Cancel") {
+                        controller.cancelInstall(model)
+                    }
+                    .buttonStyle(OrttaaiButtonStyle(.ghost, size: .small))
                 }
-                .tint(Color.Orttaai.accent)
             }
 
-            if case .failed(let message) = controller.status {
-                SettingsNotice(kind: .error, message: "S1-mini couldn't start: \(message)")
+            if case .failed(let message) = modelStatus {
+                SettingsNotice(kind: .error, message: "\(model.displayName) couldn't start: \(message)")
             }
 
-            SettingsFootnote("S1-mini by Superwhisper (Apache 2.0), built on Qwen3 0.6B. It runs inside Orttaai on this Mac.")
+            SettingsFootnote(model.footnote)
         }
-        .task {
-            await controller.refresh()
+        .task(id: model) {
+            await controller.refresh(for: model)
         }
     }
 
     @ViewBuilder
     private var accessory: some View {
-        switch controller.status {
+        switch modelStatus {
         case .checking:
             ProgressView().controlSize(.small)
-        case .notInstalled, .failed:
-            Button("Download \(Self.downloadSizeText)") {
-                Task { await controller.install() }
+        case .notInstalled:
+            Button("Download \(downloadSizeText)") {
+                controller.startInstall(model)
+            }
+            .buttonStyle(OrttaaiButtonStyle(.primary, size: .small))
+        case .failed:
+            Button("Retry") {
+                controller.startInstall(model)
             }
             .buttonStyle(OrttaaiButtonStyle(.primary, size: .small))
         case .downloading(let progress):

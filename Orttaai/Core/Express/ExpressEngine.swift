@@ -4,12 +4,19 @@
 import ExpressAudio
 import Foundation
 
-/// The speech model Express runs. Mini is the default; Pro is an optional,
-/// larger download that is a little more accurate and also covers 24
-/// European languages beyond English.
+/// The speech model Express runs.
+/// - `mini` ("Express Lite"): Fluid Speech Mini — compact 241 MB, English only.
+/// - `core` ("Express Core", default): Cohere Transcribe 2.0 Nano — 440 MB
+///   bucketed ANE + MLState Core ML with built-in alignment heads, 14 global
+///   languages + automatic language detection, Apache 2.0.
+/// - `pro` ("Express Fluid"): Fluid Speech Pro — 622 MB, 25 European languages.
 nonisolated enum ExpressModel: String, CaseIterable, Sendable {
     case mini
+    case core
     case pro
+
+    /// Default Express model for new installs.
+    static let defaultModel: ExpressModel = .core
 
     /// The id TranscriptionService loads this model under. It is never a
     /// WhisperKit variant, and never stored as `activeModelId` or
@@ -18,6 +25,7 @@ nonisolated enum ExpressModel: String, CaseIterable, Sendable {
     var modelID: String {
         switch self {
         case .mini: return "fluid-speech-mini"
+        case .core: return "cohere-transcribe-2.0-nano"
         case .pro: return "fluid-speech-pro"
         }
     }
@@ -25,30 +33,42 @@ nonisolated enum ExpressModel: String, CaseIterable, Sendable {
     var displayName: String {
         switch self {
         case .mini: return "Fluid Speech Mini"
+        case .core: return "Cohere Transcribe 2.0 Nano"
         case .pro: return "Fluid Speech Pro"
         }
     }
 
-    /// The name Settings shows: "Express" or "Express Pro".
+    /// The name Settings shows: "Express Lite", "Express Core", or "Express Fluid".
     var productName: String {
         switch self {
-        case .mini: return "Express"
-        case .pro: return "Express Pro"
+        case .mini: return "Express Lite"
+        case .core: return "Express Core"
+        case .pro: return "Express Fluid"
         }
     }
 
-    /// The credit line CC BY 4.0 asks for.
+    /// Attribution credit line.
     var attribution: String {
-        "\(displayName) by FluidVoice"
+        switch self {
+        case .mini: return "\(displayName) by FluidVoice"
+        case .core: return "\(displayName) by Cohere"
+        case .pro: return "\(displayName) by FluidVoice"
+        }
     }
 
-    /// Dictation languages this model was trained and measured on. Pro
-    /// detects which of its languages is spoken on its own, but Express only
-    /// runs when one is chosen: "auto" may mean a language it doesn't know.
+    /// Dictation languages this model was trained and measured on.
+    /// `core` covers 14 global languages and automatic language detection ("auto").
+    /// `pro` covers 25 European languages (explicit language selection).
+    /// `mini` covers English only.
     var languages: Set<String> {
         switch self {
         case .mini:
             return ["en"]
+        case .core:
+            return [
+                "auto", "ar", "de", "el", "en", "es", "fr", "it",
+                "ja", "ko", "nl", "pl", "pt", "vi", "zh",
+            ]
         case .pro:
             return [
                 "en", "bg", "hr", "cs", "da", "nl", "et", "fi", "fr", "de", "el", "hu", "it",
@@ -67,17 +87,18 @@ nonisolated enum ExpressModel: String, CaseIterable, Sendable {
     }
 }
 
-/// Express: the opt-in Fluid Speech engine (Parakeet TDT on the Neural
-/// Engine, through FluidAudio). FluidAudio itself supports macOS 14, but the
-/// models' Core ML packages need macOS 15, so every Express code path sits
-/// behind this gate and the app keeps running, with Express hidden, on 14.6.
+/// Express: Apple Neural Engine speech recognition (`Express Core` via Cohere
+/// Transcribe 2.0 Nano Core ML, plus `Express Lite` and `Express Fluid` via
+/// FluidAudio). All three models require macOS 15 (Core ML `MLState` / ANE
+/// packages), so every Express code path sits behind this gate and the app
+/// keeps running, with Express hidden, on 14.6.
 nonisolated enum ExpressEngine {
-    /// Mini's model id, the default Express model.
-    static let modelID = ExpressModel.mini.modelID
-    static let displayName = ExpressModel.mini.displayName
-    static let attribution = ExpressModel.mini.attribution
+    /// Core's model id, the default Express model.
+    static let modelID = ExpressModel.defaultModel.modelID
+    static let displayName = ExpressModel.defaultModel.displayName
+    static let attribution = ExpressModel.defaultModel.attribution
 
-    /// Whether `modelID` names an Express model, Mini or Pro.
+    /// Whether `modelID` names any Express model (Lite, Core, or Fluid).
     static func isModelID(_ modelID: String) -> Bool {
         ExpressModel(modelID: modelID) != nil
     }
@@ -100,9 +121,9 @@ nonisolated enum ExpressEngine {
             >= (minimumOSVersion.majorVersion, minimumOSVersion.minorVersion, minimumOSVersion.patchVersion)
     }
 
-    /// Mini was trained and measured on English only.
+    /// Whether the default Express model (`core`) covers `language`.
     static func supportsLanguage(_ language: String) -> Bool {
-        ExpressModel.mini.supportsLanguage(language)
+        ExpressModel.defaultModel.supportsLanguage(language)
     }
 
     /// Fluid Speech Mini and Pro load through FluidAudio as `.ultra`: the same

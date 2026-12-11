@@ -143,23 +143,29 @@ enum SemanticVectorCodec {
 
 enum SemanticVectorMath {
     nonisolated static func normalized(_ vector: [Float]) -> [Float] {
-        let magnitude = sqrt(vector.reduce(Float(0)) { $0 + $1 * $1 })
-        guard magnitude > 0 else { return vector }
-        return vector.map { $0 / magnitude }
+        guard !vector.isEmpty else { return vector }
+        var sumSq: Float = 0
+        vDSP_svesq(vector, 1, &sumSq, vDSP_Length(vector.count))
+        let magnitude = sumSq.squareRoot()
+        guard magnitude.isFinite, magnitude > 0 else { return vector }
+        var invMagnitude = 1.0 / magnitude
+        var result = [Float](repeating: 0, count: vector.count)
+        vDSP_vsmul(vector, 1, &invMagnitude, &result, 1, vDSP_Length(vector.count))
+        return result
     }
 
     nonisolated static func cosineSimilarity(_ lhs: [Float], _ rhs: [Float]) -> Double {
         guard lhs.count == rhs.count, !lhs.isEmpty else { return 0 }
-        var dot = Float(0)
-        var lhsMagnitude = Float(0)
-        var rhsMagnitude = Float(0)
-        for index in lhs.indices {
-            dot += lhs[index] * rhs[index]
-            lhsMagnitude += lhs[index] * lhs[index]
-            rhsMagnitude += rhs[index] * rhs[index]
-        }
-        guard lhsMagnitude > 0, rhsMagnitude > 0 else { return 0 }
-        return Double(dot / (sqrt(lhsMagnitude) * sqrt(rhsMagnitude)))
+        let count = vDSP_Length(lhs.count)
+        var dot: Float = 0
+        var lhsSumSq: Float = 0
+        var rhsSumSq: Float = 0
+        vDSP_dotpr(lhs, 1, rhs, 1, &dot, count)
+        vDSP_svesq(lhs, 1, &lhsSumSq, count)
+        vDSP_svesq(rhs, 1, &rhsSumSq, count)
+        guard dot.isFinite, lhsSumSq.isFinite, rhsSumSq.isFinite, lhsSumSq > 0, rhsSumSq > 0 else { return 0 }
+        let similarity = Double(dot / (lhsSumSq.squareRoot() * rhsSumSq.squareRoot()))
+        return similarity.isFinite ? similarity : 0
     }
 }
 

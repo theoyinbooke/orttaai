@@ -244,19 +244,30 @@ public struct TurnDetector: Sendable {
         patienceFrom = time
     }
 
-    /// One level reading, 0 to 1, at `time` seconds.
+    /// One level reading, 0 to 1, at `time` seconds, with an optional voice
+    /// activity detector verdict (`true`/`false` when Silero VAD is active,
+    /// `nil` to fall back to the adaptive RMS floor threshold).
     /// Reports `.ended` or `.gaveUp` once, then nothing more.
-    public mutating func feed(level: Float, at time: TimeInterval) -> Event {
+    public mutating func feed(level: Float, at time: TimeInterval, speechDetected: Bool? = nil) -> Event {
         guard !done else { return .none }
         if startedAt == nil { startedAt = time }
         let elapsed = time - (startedAt ?? time)
-        if elapsed < calibration {
-            floorSamples.append(level)
-            let floor = floorSamples.sorted()[floorSamples.count / 2]
-            threshold = max(0.08, floor * 3 + 0.03)
-            return .none
+        let isSpeech: Bool
+        if let speechDetected {
+            // Silero VAD does not depend on RMS room-floor calibration; run the
+            // state machine directly so silence immediately resets `loudSince`
+            // and never pollutes the RMS fallback floor with speech.
+            isSpeech = speechDetected
+        } else {
+            if elapsed < calibration {
+                floorSamples.append(level)
+                let floor = floorSamples.sorted()[floorSamples.count / 2]
+                threshold = max(0.08, floor * 3 + 0.03)
+                return .none
+            }
+            isSpeech = level >= threshold
         }
-        if level >= threshold {
+        if isSpeech {
             loudSince = loudSince ?? time
             lastLoud = time
             // A short click isn't speech; sustained sound is.

@@ -14,7 +14,7 @@ struct ExpressEngineCard: View {
     var onShowPolishSettings: (() -> Void)?
 
     @AppStorage("expressEngineEnabled") private var expressEngineEnabled = false
-    @AppStorage("expressModel") private var expressModelRaw = ExpressModel.mini.rawValue
+    @AppStorage("expressModel") private var expressModelRaw = ExpressModel.defaultModel.rawValue
     @AppStorage("expressWordBoostEnabled") private var expressWordBoostEnabled = true
     @AppStorage("expressLiveSegmentsEnabled") private var expressLiveSegmentsEnabled = false
     @AppStorage("dictationLanguage") private var dictationLanguage = "en"
@@ -22,7 +22,7 @@ struct ExpressEngineCard: View {
     // Read so the polish footnote redraws when the model or provider changes.
     @AppStorage("localLLMPolishModel") private var localLLMPolishModel = "gemma4:e2b"
     @AppStorage("localLLMProvider") private var localLLMProviderRaw = LocalLLMProviderKind.ollama.rawValue
-    @AppStorage("polishEngine") private var polishEngine = "s1Mini"
+    @AppStorage("polishEngine") private var polishEngine = "polishProV3"
 
     private static func downloadSizeText(_ model: ExpressModel) -> String {
         ByteCountFormatter.string(fromByteCount: ExpressModelStore.totalBytes(for: model), countStyle: .file)
@@ -30,13 +30,13 @@ struct ExpressEngineCard: View {
 
     /// The chosen model, or the one a switch is downloading.
     private var expressModel: ExpressModel {
-        controller.pendingModel ?? ExpressModel(rawValue: expressModelRaw) ?? .mini
+        controller.pendingModel ?? ExpressModel(rawValue: expressModelRaw) ?? .defaultModel
     }
 
     var body: some View {
         SettingsCard(
             "Express Engine",
-            info: "Fluid Speech models that run on the Neural Engine and finish a dictation in tens of milliseconds. Your Whisper model stays selected and is used for languages Express doesn't cover, or whenever Express can't load."
+            info: "Neural Engine speech models that finish a dictation in tens of milliseconds. Your Whisper model stays selected and is used for languages Express doesn't cover, or whenever Express can't load."
         ) {
             statusChip
         } content: {
@@ -53,7 +53,7 @@ struct ExpressEngineCard: View {
 
                 detailRow(
                     "Model",
-                    info: "Express uses Fluid Speech Mini, a compact English model. Express Pro uses Fluid Speech Pro: a larger download that makes a few fewer mistakes and also dictates in Bulgarian, Croatian, Czech, Danish, Dutch, Estonian, Finnish, French, German, Greek, Hungarian, Italian, Latvian, Lithuanian, Maltese, Polish, Portuguese, Romanian, Russian, Slovak, Slovenian, Spanish, Swedish and Ukrainian. Both are equally fast. Switching downloads the other model once, and the current one keeps dictating until it's ready. Both stay on this Mac until you remove them.",
+                    info: "Express Lite uses Fluid Speech Mini, the smallest English-only download. Express Core (default) uses Cohere Transcribe 2.0 Nano: highest accuracy, native filler removal, 14 global languages (including Arabic, Chinese, Japanese, Korean and Vietnamese) plus Auto Detect. Express Fluid uses Fluid Speech Pro for 25 European languages. Switching downloads the other model once while the current one keeps dictating.",
                     detail: modelDetail
                 ) {
                     OrttaaiSegmentedControl(
@@ -112,7 +112,13 @@ struct ExpressEngineCard: View {
                     }
 
                     if case .failed(let message) = controller.status {
-                        SettingsNotice(kind: .error, message: "Express couldn't start: \(message)")
+                        HStack(alignment: .center, spacing: Spacing.sm) {
+                            SettingsNotice(kind: .error, message: "Express couldn't start: \(message)")
+                            Button("Retry") {
+                                controller.retry()
+                            }
+                            .buttonStyle(OrttaaiButtonStyle(.secondary, size: .small))
+                        }
                     }
 
                     if let fallbackMessage = controller.fallbackMessage {
@@ -132,7 +138,7 @@ struct ExpressEngineCard: View {
                     }
                 }
 
-                SettingsFootnote("\(expressModel.attribution) (CC BY 4.0), built on NVIDIA Parakeet TDT 0.6B v3 and Moondream Parakeet Ultra. Word Boost uses NVIDIA Parakeet CTC 110M (CC BY 4.0).")
+                SettingsFootnote(attributionFootnote)
                     .padding(.top, Spacing.sm)
             }
         }
@@ -158,25 +164,38 @@ struct ExpressEngineCard: View {
     private var languageSummary: String {
         switch expressModel {
         case .mini: return "English only"
+        case .core: return "14 global languages + Auto Detect"
         case .pro: return "English and 24 more European languages"
         }
     }
 
     private var modelDetail: String {
         switch expressModel {
-        case .mini: return "Fluid Speech Mini. Compact, English."
-        case .pro: return "Fluid Speech Pro. More accurate, 25 languages."
+        case .mini: return "Fluid Speech Mini. Smallest download, English only."
+        case .core: return "Cohere Transcribe 2.0 Nano. Highest accuracy, 14 languages + Auto."
+        case .pro: return "Fluid Speech Pro. 25 European languages."
+        }
+    }
+
+    private var attributionFootnote: String {
+        switch expressModel {
+        case .core:
+            return "\(expressModel.attribution) (Apache 2.0). Word Boost uses NVIDIA Parakeet CTC 110M (CC BY 4.0)."
+        case .mini, .pro:
+            return "\(expressModel.attribution) (CC BY 4.0), built on NVIDIA Parakeet TDT 0.6B v3 and Moondream Parakeet Ultra. Word Boost uses NVIDIA Parakeet CTC 110M (CC BY 4.0)."
         }
     }
 
     private var languageNotice: String {
         switch expressModel {
         case .mini:
-            return "Express is English only, so dictation uses your Whisper model while the language isn't English."
+            return "Express Lite is English only, so dictation uses your Whisper model while the language isn't English."
+        case .core:
+            return "Express Core doesn't cover this language, so dictation uses your Whisper model."
         case .pro where dictationLanguage == "auto":
-            return "Express Pro needs a chosen language, so dictation uses your Whisper model while the language is set to Auto Detect."
+            return "Express Fluid needs a chosen language, so dictation uses your Whisper model while the language is set to Auto Detect."
         case .pro:
-            return "Express Pro doesn't cover this language, so dictation uses your Whisper model."
+            return "Express Fluid doesn't cover this language, so dictation uses your Whisper model."
         }
     }
 
@@ -237,6 +256,7 @@ struct ExpressEngineCard: View {
         let settings = AppSettings()
         let model: String
         switch settings.polishEngineChoice {
+        case .polishProV3: model = "OrttaKey Polish Pro v3 on this Mac"
         case .s1Mini: model = "S1-mini on this Mac"
         case .localLLM: model = "\(settings.normalizedLocalLLMPolishModel) on \(settings.polishLLMProvider.displayName)"
         case .appleIntelligence: model = "Apple Intelligence"
@@ -260,12 +280,28 @@ struct ExpressEngineCard: View {
     private var progressView: some View {
         switch controller.status {
         case .downloading(let progress):
-            ProgressView(value: progress) {
-                Text("Downloading \(expressModel.displayName)… \(Int(progress * 100))%")
-                    .font(.Orttaai.caption)
-                    .foregroundStyle(Color.Orttaai.textSecondary)
+            let totalBytes = ExpressModelStore.totalBytes(for: expressModel)
+            let downloadedText = ByteCountFormatter.string(
+                fromByteCount: Int64((Double(totalBytes) * max(0, min(progress, 1))).rounded()),
+                countStyle: .file
+            )
+            let totalText = Self.downloadSizeText(expressModel)
+            let label = progress < 0.005
+                ? "Connecting to download \(expressModel.displayName)…"
+                : "Downloading \(expressModel.displayName)… \(downloadedText) of \(totalText) (\(Int(progress * 100))%)"
+            HStack(alignment: .center, spacing: Spacing.sm) {
+                ProgressView(value: max(0, min(progress, 1))) {
+                    Text(label)
+                        .font(.Orttaai.caption)
+                        .foregroundStyle(Color.Orttaai.textSecondary)
+                }
+                .tint(Color.Orttaai.accent)
+
+                Button("Cancel") {
+                    controller.cancelDownload()
+                }
+                .buttonStyle(OrttaaiButtonStyle(.ghost, size: .small))
             }
-            .tint(Color.Orttaai.accent)
             .padding(.vertical, Spacing.xs)
         case .loading:
             HStack(spacing: Spacing.xs) {

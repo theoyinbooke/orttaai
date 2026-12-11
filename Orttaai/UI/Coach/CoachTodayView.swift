@@ -1,165 +1,106 @@
 // CoachTodayView.swift
 // Orttaai
 //
-// Coach's home: your voice shape for each way of talking, this week's focus
-// or the habit you're on, the days you dictated, and a real moment caught
-// in the wild.
+// Coach's action-first home: launch today's rep (or swap it), rehearse a real
+// upcoming conversation live by voice, redo a recent rough dictation, and act
+// directly on your active habit or weakest signal.
 
 import CoachCore
 import SwiftUI
 
 struct CoachTodayView: View {
     let snapshot: CoachSnapshot
-    let onShowProof: () -> Void
-    let onShareWeek: () -> Void
+    let onShowPractice: () -> Void
+    let onShowProgress: () -> Void
+    let onOpenSettings: () -> Void
 
     @ObservedObject private var center = CoachCenter.shared
-    @State private var lens: CoachMode?
+    @State private var skillOffset = 0
+    @State private var customSituation = ""
+    @State private var redoCandidates: [CoachCenter.RedoCandidate] = []
+    @State private var redoIndex = 0
 
-    private var mode: CoachMode { lens ?? snapshot.busiestMode }
+    private var activeSkill: CoachSkill {
+        guard skillOffset > 0 else { return snapshot.todaysSkill }
+        let ordered = CoachTrack.allCases.map { snapshot.currentSkill(in: $0) }
+        let baseIndex = ordered.firstIndex(of: snapshot.todaysSkill) ?? 0
+        return ordered[(baseIndex + skillOffset) % ordered.count]
+    }
+
+    private var activeKind: CoachRepKind {
+        skillOffset == 0 ? snapshot.todaysKind : .drill
+    }
+
+    private var weakestSignal: (mode: CoachMode, axis: CoachAxis, score: Double)? {
+        let mode = snapshot.busiestMode
+        let shape = snapshot.shape(for: mode)
+        guard let lowest = shape.nowAxes.min(by: { $0.value < $1.value }) else { return nil }
+        return (mode, lowest.key, lowest.value)
+    }
 
     var body: some View {
         CoachPage(eyebrow: "Coach", title: CoachCopy.greeting(for: snapshot.builtAt)) {
-            Button(action: onShareWeek) {
-                Label("Share this week", systemImage: "square.and.arrow.up")
+            Button(action: onOpenSettings) {
+                Label("Coaches & models", systemImage: "slider.horizontal.3")
             }
             .buttonStyle(CoachSecondaryButtonStyle())
         } content: {
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .top, spacing: 20) {
-                    voiceCard.frame(width: 500)
-                    // An ideal width, so the long focus line is measured
-                    // wrapped rather than on one line.
-                    rightColumn.frame(minWidth: 440, idealWidth: 520, maxWidth: .infinity)
+                    leftColumn.frame(minWidth: 390, idealWidth: 520, maxWidth: .infinity)
+                    rightColumn.frame(minWidth: 330, idealWidth: 440, maxWidth: .infinity)
                 }
                 VStack(spacing: 20) {
-                    voiceCard
+                    leftColumn
                     rightColumn
                 }
             }
         }
-    }
-
-    // MARK: Voice shape
-
-    private var voiceCard: some View {
-        let shape = snapshot.shape(for: mode)
-        let recent = snapshot.recentByMode[mode] ?? 0
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Text("Your voice")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(CoachStyle.ink)
-                CoachInfoButton(
-                    title: "Your voice",
-                    text: "Six things about your last 28 days of dictation in this way of talking, from 0 at the centre to best at the edge. The dashed outline is the 28 days before. Points marked with a bubble are judged by your local model, a few dictations a day; the rest are counted. Each point needs 8 dictations."
-                )
-                Spacer()
-            }
-            lensPicker
-            ZStack {
-                VoiceShapeView(shape: shape)
-                    .frame(height: 400)
-                // Only on an empty shape, where it can't sit on the lines.
-                if shape.nowAxes.isEmpty {
-                    VStack(spacing: 2) {
-                        Text("\(recent)")
-                            .font(CoachStyle.display(40))
-                            .foregroundStyle(CoachStyle.ink)
-                        Text("of \(CoachSnapshot.fullShapeDictations) dictations")
-                            .font(CoachStyle.label)
-                            .foregroundStyle(CoachStyle.ink3)
-                    }
-                }
-            }
-            HStack(spacing: 16) {
-                legend("Now", dashed: false)
-                if !shape.thenAxes.isEmpty {
-                    legend("4 weeks ago", dashed: true)
-                }
-                Spacer(minLength: 8)
-                Text(CoachCopy.insight(shape, recent: recent, judge: center.judgeState))
-                    .font(.system(size: 13))
-                    .foregroundStyle(CoachStyle.ink)
-                    .multilineTextAlignment(.trailing)
-            }
-        }
-        .padding(22)
-        .coachSurface()
-    }
-
-    private var lensPicker: some View {
-        HStack(spacing: 4) {
-            ForEach(CoachMode.shaped) { item in
-                let selected = item == mode
-                Button {
-                    lens = item
-                } label: {
-                    Text(item.title)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(selected ? Color.orttaai(light: "FFFFFF", dark: "1B1917") : CoachStyle.ink2)
-                        .padding(.horizontal, 12)
-                        .frame(height: 32)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(selected ? Color.Orttaai.accent : .clear))
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-            }
-        }
-        .padding(4)
-        .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(Color.orttaai(light: "F1ECE4", dark: "18171A")))
-    }
-
-    private func legend(_ title: String, dashed: Bool) -> some View {
-        HStack(spacing: 8) {
-            if dashed {
-                Rectangle()
-                    .stroke(style: StrokeStyle(lineWidth: 2, dash: [3, 3]))
-                    .foregroundStyle(CoachStyle.muted)
-                    .frame(width: 16, height: 1)
-            } else {
-                Capsule().fill(Color.Orttaai.accent).frame(width: 16, height: 3)
-            }
-            Text(title)
-                .font(.system(size: 13))
-                .foregroundStyle(dashed ? CoachStyle.ink3 : CoachStyle.ink2)
+        .task(id: snapshot.dictations) {
+            let picks = await center.recentRedoCandidates(limit: 4)
+            redoCandidates = picks
+            if redoIndex >= picks.count { redoIndex = 0 }
         }
     }
 
-    // MARK: Right column
+    // MARK: Left column — primary spoken actions
 
-    private var rightColumn: some View {
-        VStack(spacing: 16) {
+    private var leftColumn: some View {
+        VStack(spacing: 18) {
             todaysRepCard
-            weekCard
-            if let habit = snapshot.habits.first, snapshot.caught == nil {
-                habitCard(habit)
-            } else {
-                caughtCard
-            }
+            quickRehearseCard
         }
     }
 
     private var todaysRepCard: some View {
-        let skill = snapshot.todaysSkill
+        let skill = activeSkill
+        let kind = activeKind
         let persona = CoachPreferences.persona(for: skill.track.mode ?? snapshot.busiestMode)
-        return VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 6) {
+        return VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 8) {
                 CoachEyebrow(text: "Today's rep")
-                Text("· \(skill.track.title) · \(snapshot.todaysKind.title)")
+                Text("· \(skill.track.title) · \(kind.title)")
                     .font(CoachStyle.label)
                     .foregroundStyle(Color.orttaai(light: "6B5532", dark: "C9B79B"))
+                Spacer()
+                Button {
+                    skillOffset += 1
+                } label: {
+                    Label("Swap", systemImage: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(CoachStyle.warmInk)
+                }
+                .buttonStyle(.plain)
+                .help("Pick a different skill for today's rep")
             }
             HStack(alignment: .top, spacing: 14) {
-                CoachPersonaGlyph(persona: persona, size: 44)
-                Text("“\(CoachCopy.repIntro(persona, skill: skill, kind: snapshot.todaysKind))”")
-                    .font(.system(size: 22, weight: .semibold))
+                CoachPersonaGlyph(persona: persona, size: 46)
+                Text("“\(CoachCopy.repIntro(persona, skill: skill, kind: kind))”")
+                    .font(.system(size: 21, weight: .semibold))
                     .foregroundStyle(CoachStyle.ink)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: 0)
-            HStack(spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(skill.title)
                         .font(.system(size: 16, weight: .semibold))
@@ -167,139 +108,152 @@ struct CoachTodayView: View {
                     Text(skill.why)
                         .font(CoachStyle.label)
                         .foregroundStyle(Color.orttaai(light: "6B5532", dark: "C9B79B"))
-                        .lineLimit(1)
+                        .lineLimit(2)
                 }
-                Spacer(minLength: 8)
+                Spacer(minLength: 10)
                 Button {
-                    Task { await center.beginRep(skill, kind: snapshot.todaysKind, spoken: true) }
+                    Task { await center.beginRep(skill, kind: kind, spoken: true) }
                 } label: {
-                    Label("Speak it", systemImage: "mic")
+                    Label("Start rep", systemImage: "mic.fill")
                 }
                 .buttonStyle(CoachPrimaryButtonStyle())
-                if !skill.speakOnly {
-                    Button("Type it") {
-                        Task { await center.beginRep(skill, kind: snapshot.todaysKind, spoken: false) }
-                    }
-                    .buttonStyle(CoachSecondaryButtonStyle())
-                }
             }
         }
         .padding(26)
-        .frame(maxWidth: .infinity, minHeight: 230, alignment: .topLeading)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
         .coachSurface(CoachStyle.warm, border: CoachStyle.warmBorder)
     }
 
-    private func habitCard(_ state: CoachHabitState) -> some View {
-        let verdict = state.verdict
-        return VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 6) {
-                CoachEyebrow(text: "Your habit")
-                Text("· " + CoachFormat.modeLabel(state.mode))
-                    .font(CoachStyle.label)
-                    .foregroundStyle(Color.orttaai(light: "6B5532", dark: "C9B79B"))
-                Spacer()
-                CoachTag(text: verdict.status.title, color: verdict.status.color)
-            }
-            Text(state.title)
-                .font(CoachStyle.display(28))
-                .foregroundStyle(CoachStyle.ink)
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(CoachFormat.percent(verdict.beforeShare))
-                    .font(CoachStyle.display(24))
-                    .foregroundStyle(CoachStyle.muted)
-                Image(systemName: "arrow.right")
-                    .foregroundStyle(CoachStyle.ink3)
-                Text(CoachFormat.percent(verdict.afterShare))
-                    .font(CoachStyle.display(44))
-                    .foregroundStyle(verdict.status == .working ? CoachStyle.gain : CoachStyle.ink)
-                Text("of dictations")
-                    .font(CoachStyle.label)
-                    .foregroundStyle(CoachStyle.ink3)
-            }
-            HStack(spacing: 6) {
-                ForEach(0..<HabitJudge.window, id: \.self) { index in
-                    if index < verdict.after.count {
-                        Circle()
-                            .fill(verdict.after[index] ? Color.Orttaai.accent : CoachStyle.wash(0.14))
-                            .frame(width: 12, height: 12)
-                    } else {
-                        Circle()
-                            .stroke(CoachStyle.wash(0.2), style: StrokeStyle(lineWidth: 1.5, dash: [3, 3]))
-                            .frame(width: 12, height: 12)
-                    }
-                }
-            }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(verdict.after.filter { $0 }.count) of the last \(verdict.after.count) dictations met it")
-            Spacer(minLength: 0)
+    private var quickRehearseCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text(CoachCopy.progressLine(verdict))
-                    .font(CoachStyle.label)
-                    .foregroundStyle(Color.orttaai(light: "6B5532", dark: "C9B79B"))
-                Spacer(minLength: 8)
-                Button("See proof", action: onShowProof)
-                    .buttonStyle(CoachPrimaryButtonStyle())
-            }
-        }
-        .padding(26)
-        .frame(maxWidth: .infinity, minHeight: 250, alignment: .topLeading)
-        .coachSurface(CoachStyle.warm, border: CoachStyle.warmBorder)
-    }
-
-    private var weekCard: some View {
-        HStack(spacing: 24) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("This week")
-                    .font(CoachStyle.label)
-                    .foregroundStyle(CoachStyle.ink3)
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text("\(snapshot.repsThisWeek)")
-                        .font(CoachStyle.display(26))
+                VStack(alignment: .leading, spacing: 2) {
+                    CoachEyebrow(text: "Rehearse live")
+                    Text("Talk through a real conversation before it happens")
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(CoachStyle.ink)
-                    Text(snapshot.repsThisWeek == 1 ? "rep" : "reps")
-                        .font(.system(size: 14))
-                        .foregroundStyle(CoachStyle.ink3)
                 }
+                Spacer()
+                Button("All scenes →", action: onShowPractice)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.Orttaai.accent)
             }
-            .frame(width: 130, alignment: .leading)
-            HStack {
-                ForEach(snapshot.week) { day in
-                    let practised = snapshot.repDays.contains(day.date)
-                    VStack(spacing: 6) {
-                        ZStack {
-                            Circle()
-                                .stroke(
-                                    practised ? Color.Orttaai.accent : day.dictated ? Color.Orttaai.accent.opacity(0.3) : CoachStyle.wash(day.isFuture ? 0.08 : 0.14),
-                                    style: StrokeStyle(lineWidth: 5, dash: day.isFuture ? [3, 5] : [])
-                                )
+            HStack(spacing: 10) {
+                TextField("e.g. Tell a client Friday's launch slips to Monday…", text: $customSituation)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 14))
+                    .foregroundStyle(CoachStyle.ink)
+                    .padding(.horizontal, 14)
+                    .frame(height: 40)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(CoachStyle.surfaceRaised))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(CoachStyle.line, lineWidth: 1))
+                    .onSubmit { launchCustomScene() }
+                Button {
+                    launchCustomScene()
+                } label: {
+                    Label("Rehearse", systemImage: "waveform")
+                }
+                .buttonStyle(CoachPrimaryButtonStyle(compact: true))
+                .disabled(customSituation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            HStack(spacing: 8) {
+                ForEach(Array(CoachScene.all.prefix(3))) { scene in
+                    Button {
+                        center.beginScene(scene)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(String(scene.partnerName.prefix(1)))
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(CoachStyle.ink)
+                                .frame(width: 20, height: 20)
+                                .background(Circle().fill(Color.orttaai(light: "C9DBF0", dark: "3E5F82")))
+                            Text(scene.title)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(CoachStyle.ink2)
+                                .lineLimit(1)
                         }
-                        .frame(width: 34, height: 34)
-                        Text(day.label)
-                            .font(.system(size: 12, weight: day.isToday ? .semibold : .regular))
-                            .foregroundStyle(day.isToday ? CoachStyle.ink : CoachStyle.ink3)
+                        .padding(.horizontal, 10)
+                        .frame(height: 32)
+                        .background(Capsule().fill(CoachStyle.surfaceRaised))
+                        .overlay(Capsule().stroke(CoachStyle.line, lineWidth: 1))
                     }
-                    .frame(maxWidth: .infinity)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("\(day.label): \(practised ? "practised" : day.dictated ? "dictated, no rep" : "nothing yet")")
+                    .buttonStyle(.plain)
                 }
             }
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 18)
+        .padding(22)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .coachSurface()
     }
 
+    private func launchCustomScene() {
+        let trimmed = customSituation.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        customSituation = ""
+        center.beginCustomScene(situation: trimmed)
+    }
+
+    // MARK: Right column — real dictation redo, active habit, weekly pulse
+
+    private var rightColumn: some View {
+        VStack(spacing: 16) {
+            redoOrCaughtCard
+            habitOrFocusCard
+            pulseStrip
+        }
+    }
+
     @ViewBuilder
-    private var caughtCard: some View {
-        if let caught = snapshot.caught {
-            Button(action: onShowProof) {
-                HStack(spacing: 22) {
-                    VStack(alignment: .leading, spacing: 8) {
+    private var redoOrCaughtCard: some View {
+        if !redoCandidates.isEmpty {
+            let candidate = redoCandidates[redoIndex % redoCandidates.count]
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    CoachEyebrow(text: "Redo a real dictation")
+                    Spacer()
+                    if redoCandidates.count > 1 {
+                        Button("Another") {
+                            redoIndex = (redoIndex + 1) % redoCandidates.count
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(CoachStyle.ink3)
+                    }
+                }
+                Text(redoMeta(candidate))
+                    .font(CoachStyle.label)
+                    .foregroundStyle(CoachStyle.ink3)
+                Text("“\(candidate.quote.text)”")
+                    .font(.system(size: 15))
+                    .foregroundStyle(CoachStyle.ink)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Text(candidate.reason)
+                        .font(CoachStyle.label)
+                        .foregroundStyle(CoachStyle.warmInk)
+                    Spacer()
+                    Button {
+                        center.beginRedo(candidate.skill, source: candidate.quote, spoken: true)
+                    } label: {
+                        Label("Redo aloud", systemImage: "arrow.counterclockwise")
+                    }
+                    .buttonStyle(CoachSecondaryButtonStyle(compact: true))
+                }
+            }
+            .padding(22)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .coachSurface()
+        } else if let caught = snapshot.caught {
+            Button(action: onShowProgress) {
+                HStack(spacing: 18) {
+                    VStack(alignment: .leading, spacing: 6) {
                         Text(CoachCopy.caughtLabel(caught.quote))
                             .font(CoachStyle.label)
                             .foregroundStyle(CoachStyle.ink3)
                         Text("“\(caught.quote.text)”")
-                            .font(.system(size: 16))
+                            .font(.system(size: 15))
                             .foregroundStyle(CoachStyle.ink)
                             .lineLimit(3)
                             .multilineTextAlignment(.leading)
@@ -308,7 +262,7 @@ struct CoachTodayView: View {
                     if caught.streak >= 2 {
                         VStack(alignment: .trailing, spacing: 2) {
                             Text("\(caught.streak)")
-                                .font(CoachStyle.display(34))
+                                .font(CoachStyle.display(30))
                                 .foregroundStyle(CoachStyle.gain)
                             Text("in a row")
                                 .font(CoachStyle.label)
@@ -316,37 +270,198 @@ struct CoachTodayView: View {
                         }
                     }
                 }
-                .padding(.horizontal, 24)
-                .padding(.vertical, 20)
+                .padding(22)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .coachSurface()
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-        } else {
-            HStack(spacing: 18) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 22))
-                    .foregroundStyle(CoachStyle.muted)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Caught in the wild")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(CoachStyle.ink)
-                    Text("Your best real moments will show up here.")
-                        .font(.system(size: 14))
-                        .foregroundStyle(CoachStyle.ink3)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 20)
-            .overlay(
-                RoundedRectangle(cornerRadius: CoachStyle.radius, style: .continuous)
-                    .stroke(CoachStyle.wash(0.14), style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
-            )
         }
     }
+
+    private func redoMeta(_ candidate: CoachCenter.RedoCandidate) -> String {
+        let when = candidate.quote.createdAt.formatted(.relative(presentation: .named))
+        if let app = candidate.quote.appName, !app.isEmpty {
+            return "In \(app) · \(when)"
+        }
+        return "Dictated \(when)"
+    }
+
+    @ViewBuilder
+    private var habitOrFocusCard: some View {
+        if let habit = snapshot.habits.first {
+            let verdict = habit.verdict
+            let matchingSkill = center.skill(for: habit.target, mode: habit.mode)
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 6) {
+                    CoachEyebrow(text: "Active habit")
+                    Text("· " + CoachFormat.modeLabel(habit.mode))
+                        .font(CoachStyle.label)
+                        .foregroundStyle(CoachStyle.ink3)
+                    Spacer()
+                    CoachTag(text: verdict.status.title, color: verdict.status.color)
+                }
+                Text(habit.title)
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(CoachStyle.ink)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(CoachFormat.percent(verdict.beforeShare))
+                        .font(CoachStyle.display(22))
+                        .foregroundStyle(CoachStyle.muted)
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 13))
+                        .foregroundStyle(CoachStyle.ink3)
+                    Text(CoachFormat.percent(verdict.afterShare))
+                        .font(CoachStyle.display(34))
+                        .foregroundStyle(verdict.status == .working ? CoachStyle.gain : CoachStyle.ink)
+                    Text("of dictations")
+                        .font(CoachStyle.label)
+                        .foregroundStyle(CoachStyle.ink3)
+                }
+                HStack(spacing: 5) {
+                    ForEach(0..<HabitJudge.window, id: \.self) { index in
+                        if index < verdict.after.count {
+                            Circle()
+                                .fill(verdict.after[index] ? Color.Orttaai.accent : CoachStyle.wash(0.14))
+                                .frame(width: 10, height: 10)
+                        } else {
+                            Circle()
+                                .stroke(CoachStyle.wash(0.2), style: StrokeStyle(lineWidth: 1.2, dash: [2.5, 2.5]))
+                                .frame(width: 10, height: 10)
+                        }
+                    }
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(verdict.after.filter { $0 }.count) of \(verdict.after.count) dictations met it")
+                HStack(spacing: 10) {
+                    Text(CoachCopy.progressLine(verdict))
+                        .font(CoachStyle.label)
+                        .foregroundStyle(CoachStyle.ink3)
+                        .lineLimit(1)
+                    Spacer(minLength: 6)
+                    Button("Practise now") {
+                        Task { await center.beginRep(matchingSkill, kind: .redo, spoken: true) }
+                    }
+                    .buttonStyle(CoachPrimaryButtonStyle(compact: true))
+                    Button("Progress →", action: onShowProgress)
+                        .buttonStyle(.plain)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(CoachStyle.ink2)
+                }
+            }
+            .padding(22)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .coachSurface()
+        } else if let pick = snapshot.suggestions.first {
+            let matchingSkill = CoachTrack.skill(for: .measure(pick.measure), mode: pick.mode)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    CoachEyebrow(text: "Biggest opportunity")
+                    Text("· " + CoachFormat.modeLabel(pick.mode))
+                        .font(CoachStyle.label)
+                        .foregroundStyle(CoachStyle.ink3)
+                    Spacer()
+                }
+                Text(pick.measure.habitTitle)
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(CoachStyle.ink)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(CoachFormat.figure(pick.figure, pick.measure))
+                        .font(CoachStyle.display(30))
+                        .foregroundStyle(CoachStyle.ink)
+                    Text(pick.measure.unit + " right now")
+                        .font(CoachStyle.label)
+                        .foregroundStyle(CoachStyle.ink3)
+                }
+                HStack(spacing: 10) {
+                    Button("Practise now") {
+                        Task { await center.beginRep(matchingSkill, kind: .redo, spoken: true) }
+                    }
+                    .buttonStyle(CoachPrimaryButtonStyle(compact: true))
+                    Button("Track as habit") {
+                        center.startHabit(pick)
+                    }
+                    .buttonStyle(CoachSecondaryButtonStyle(compact: true))
+                }
+            }
+            .padding(22)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .coachSurface()
+        }
+    }
+
+    private var pulseStrip: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("This week")
+                        .font(CoachStyle.label)
+                        .foregroundStyle(CoachStyle.ink3)
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Text("\(snapshot.repsThisWeek)")
+                            .font(CoachStyle.display(22))
+                            .foregroundStyle(CoachStyle.ink)
+                        Text(snapshot.repsThisWeek == 1 ? "rep" : "reps")
+                            .font(.system(size: 13))
+                            .foregroundStyle(CoachStyle.ink3)
+                    }
+                }
+                .frame(width: 96, alignment: .leading)
+                HStack {
+                    ForEach(snapshot.week) { day in
+                        let practised = snapshot.repDays.contains(day.date)
+                        VStack(spacing: 5) {
+                            Circle()
+                                .stroke(
+                                    practised ? Color.Orttaai.accent : day.dictated ? Color.Orttaai.accent.opacity(0.32) : CoachStyle.wash(day.isFuture ? 0.08 : 0.14),
+                                    style: StrokeStyle(lineWidth: 4, dash: day.isFuture ? [2.5, 4] : [])
+                                )
+                                .frame(width: 26, height: 26)
+                            Text(day.label)
+                                .font(.system(size: 11, weight: day.isToday ? .semibold : .regular))
+                                .foregroundStyle(day.isToday ? CoachStyle.ink : CoachStyle.ink3)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+            Divider().overlay(CoachStyle.line)
+            HStack(spacing: 10) {
+                if let weak = weakestSignal {
+                    let weakSkill = CoachTrack.skill(for: weak.axis, mode: weak.mode)
+                    Button {
+                        Task { await center.beginRep(weakSkill, kind: .drill, spoken: true) }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "scope")
+                                .font(.system(size: 12))
+                                .foregroundStyle(Color.Orttaai.accent)
+                            Text("Sharpen: \(weak.axis.title) (\(Int((weak.score * 100).rounded()))%)")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(CoachStyle.ink)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help("Start a rep targeting \(weak.axis.title)")
+                } else {
+                    Text("\(snapshot.dictationsThisWeek) dictations counted this week")
+                        .font(CoachStyle.label)
+                        .foregroundStyle(CoachStyle.ink3)
+                }
+                Spacer()
+                Button("Voice shape →", action: onShowProgress)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.Orttaai.accent)
+            }
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 16)
+        .coachSurface()
+    }
 }
+
+// MARK: - Copy
 
 /// Coach's words, from the numbers.
 enum CoachCopy {
@@ -379,9 +494,9 @@ enum CoachCopy {
     static func judgeLine(_ judge: CoachJudgeState) -> String {
         switch judge {
         case .noServer: return "Start Ollama or LM Studio to judge the rest."
-        case .notInstalled(let model): return "\(model) isn't installed. Pick a judge in Cast › Models."
+        case .notInstalled(let model): return "\(model) isn't installed. Pick a judge in Coaches & models."
         case .checking(let model, _, _): return "Checking whether \(model) can judge fairly…"
-        case .failed(let grade): return "\(grade.model) didn't pass the judge check. Try another in Cast › Models."
+        case .failed(let grade): return "\(grade.model) didn't pass the judge check. Try another in Coaches & models."
         case .passed, .unknown: return "Your local model is judging the rest, a few a day."
         }
     }

@@ -148,6 +148,56 @@ struct S1MiniPolisherTests {
         #expect(speculative.generateSeconds < baseline.generateSeconds)
     }
 
+    @Test("PolishPrompt v3 contract builds exact suffixes, style mapping, and bounded [Words:] hints")
+    func v3PromptContract() {
+        #expect(PolishPrompt.normalizedV3Style("semi-casual") == "semi-formal")
+        #expect(PolishPrompt.polishInstructions(for: .v3, stylingRawValue: "semi-casual")
+                == PolishPrompt.v3BaseInstructions + PolishPrompt.v3OrdinaryPolishSuffix)
+        #expect(PolishPrompt.polishInstructions(for: .v3, stylingRawValue: "shorter")
+                == PolishPrompt.v3BaseInstructions + PolishPrompt.v3ShorterSuffix)
+        #expect(PolishPrompt.polishInstructions(for: .v3, stylingRawValue: "formal")
+                == PolishPrompt.v3BaseInstructions + PolishPrompt.v3FormalSuffix)
+        #expect(PolishPrompt.v3EditInstructions == PolishPrompt.v3BaseInstructions + PolishPrompt.v3EditSuffix)
+
+        let control = PolishPrompt.polishControlLine(
+            for: .v3,
+            stylingRawValue: "semi-casual",
+            wordHints: ["Orttaai", "Arhbit", "orttaai", "bad[bracket]"]
+        )
+        #expect(control == "[Task: polish] [Styling: semi-formal] [Structure: lists] [Context: general] [Words: Arhbit, Orttaai]")
+
+        let editPrompt = PolishPrompt.v3EditChatPrompt(selection: "Hello world.", request: "Make it formal.", wordHints: ["Orttaai"])
+        #expect(editPrompt.contains(PolishPrompt.v3EditSuffix))
+        #expect(editPrompt.contains("[Task: edit] [Styling: as-is] [Structure: lists] [Context: general] [Words: Orttaai]\nHello world.\n\nRequest: Make it formal."))
+    }
+
+    @Test("OrttaKey Polish Pro v3 runs on GPU with v3 prompt and [Words:] hints",
+          .enabled(if: FileManager.default.fileExists(atPath: S1MiniPolisherTests.localV3ProModel)))
+    func realV3ProModel() async throws {
+        let polisher = S1MiniPolisher(modelPath: Self.localV3ProModel, promptSchema: .v3)
+        try await polisher.load()
+        let started = ContinuousClock.now
+        let outcome = try await polisher.polish(
+            "um so we are testing this inside orbit right now and uh let's ship it friday",
+            wordHints: ["Arhbit", "Meetumo"],
+            deadline: .now.advanced(by: .seconds(5))
+        )
+        let elapsed = started.duration(to: .now)
+        #expect(outcome.applied)
+        #expect(!outcome.text.lowercased().contains("um "))
+        #expect(outcome.text.contains("Arhbit"))
+        #expect(elapsed < .seconds(1))
+
+        let editText = try await polisher.edit(
+            selection: "we ship on friday",
+            request: "make it formal",
+            deadline: .now.advanced(by: .seconds(5))
+        )
+        #expect(editText != nil && !editText!.isEmpty)
+    }
+
     /// Where Orttaai's model folder keeps S1-mini on this Mac.
     static let localModel = "/Volumes/MyExtSSD/Huggingface/models/superwhisper/s1-mini-GGUF/s1-mini-q4_k_m.gguf"
+    /// Local v3 Pro GGUF export on SSD for live GPU verification.
+    static let localV3ProModel = "/Volumes/MyExtSSD/AI/Training/orttakey-s1-plus/v3_local_export/gguf/orttakey-polish-v3-pro-0.6b-28l-q4_k_m.gguf"
 }

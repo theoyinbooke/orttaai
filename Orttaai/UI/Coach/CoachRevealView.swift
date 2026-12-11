@@ -15,6 +15,7 @@ struct CoachRevealView: View {
     let onNext: () -> Void
     let onDone: () -> Void
     @ObservedObject private var center = CoachCenter.shared
+    @AppStorage(CoachPreferences.readAloudKey) private var readAloud = false
     @State private var habitStarted = false
 
     var body: some View {
@@ -31,6 +32,9 @@ struct CoachRevealView: View {
                     }
                 }
                 words
+                if let tighter = result.tighterVersion {
+                    tighterVersionCard(tighter)
+                }
                 checksStrip
                 actions
             }
@@ -69,10 +73,30 @@ struct CoachRevealView: View {
         HStack(alignment: .center, spacing: 20) {
             CoachPersonaGlyph(persona: result.plan.persona, size: 60)
             VStack(alignment: .leading, spacing: 8) {
-                Text(result.plan.persona.name.uppercased())
-                    .font(CoachStyle.eyebrow)
-                    .tracking(1)
-                    .foregroundStyle(CoachStyle.warmInk)
+                HStack(spacing: 10) {
+                    Text(result.plan.persona.name.uppercased())
+                        .font(CoachStyle.eyebrow)
+                        .tracking(1)
+                        .foregroundStyle(CoachStyle.warmInk)
+                    Spacer(minLength: 0)
+                    Button {
+                        readAloud.toggle()
+                        if readAloud {
+                            CoachVoice.shared.speak(result.note)
+                        } else {
+                            CoachVoice.shared.stop()
+                        }
+                    } label: {
+                        Label(readAloud ? "Auto-read on" : "Auto-read off", systemImage: readAloud ? "speaker.wave.2.fill" : "speaker.slash")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(readAloud ? CoachStyle.warmInk : CoachStyle.ink3)
+                            .padding(.horizontal, 8)
+                            .frame(height: 24)
+                            .background(Capsule().fill(CoachStyle.wash(0.06)))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Automatically read your coach's note aloud after each rep")
+                }
                 Text("“\(result.note)”")
                     .font(.system(size: 21, weight: .medium))
                     .foregroundStyle(CoachStyle.ink)
@@ -132,6 +156,38 @@ struct CoachRevealView: View {
         .coachSurface(Color.orttaai(light: "FFFFFF", dark: "1D1C1F"), border: warm ? CoachStyle.warmBorder : CoachStyle.line)
     }
 
+    private func tighterVersionCard(_ tighter: String) -> some View {
+        HStack(alignment: .center, spacing: 18) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.Orttaai.accent)
+                    Text("A tighter way to say it")
+                        .font(CoachStyle.label)
+                        .foregroundStyle(CoachStyle.warmInk)
+                }
+                Text("“\(tighter)”")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(CoachStyle.ink)
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            Spacer(minLength: 0)
+            Button {
+                CoachVoice.shared.speak(tighter)
+            } label: {
+                Label("Hear it", systemImage: "play.fill")
+            }
+            .buttonStyle(CoachSecondaryButtonStyle(compact: true))
+            .accessibilityLabel("Hear the tighter version aloud")
+        }
+        .padding(22)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .coachSurface(CoachStyle.warm, border: CoachStyle.warmBorder)
+    }
+
     // MARK: Checks
 
     private var checksStrip: some View {
@@ -143,7 +199,7 @@ struct CoachRevealView: View {
                 CoachInfoButton(
                     title: "How it was scored",
                     text: result.judgeModel.map { "Counted checks are exact. The others were each asked as one yes or no question of \($0) on this Mac, with how sure it was. Your coach doesn't change the score." }
-                        ?? "Only the counted checks ran. The rest need a local model (Ollama or LM Studio) that has passed the judge check in Cast › Models."
+                        ?? "Only the counted checks ran. The rest need a local model (Ollama or LM Studio) that has passed the judge check in Coaches & models."
                 )
                 Spacer()
             }

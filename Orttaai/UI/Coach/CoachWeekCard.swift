@@ -6,6 +6,7 @@
 
 import AppKit
 import CoachCore
+import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -121,6 +122,8 @@ struct CoachCardShareSheet<Card: View>: View {
     let card: Card
     @Environment(\.dismiss) private var dismiss
     @State private var feedback: String?
+    @State private var isExporting = false
+    @State private var exportTask: Task<Void, Never>?
     @State private var anchor = CoachShareAnchor()
 
     var body: some View {
@@ -144,6 +147,7 @@ struct CoachCardShareSheet<Card: View>: View {
                 Button("Share…", action: share)
                     .background(CoachShareAnchorView(anchor: anchor))
             }
+            .disabled(isExporting)
             .buttonStyle(CoachSecondaryButtonStyle())
             if let feedback {
                 Text(feedback)
@@ -155,49 +159,107 @@ struct CoachCardShareSheet<Card: View>: View {
         .frame(width: 460)
         .background(CoachStyle.ground)
         .preferredColorScheme(.dark)
+        .onDisappear {
+            exportTask?.cancel()
+            exportTask = nil
+        }
     }
 
-    private func pngData() -> Data? {
+    /// Renders the SwiftUI card to a `CGImage` on the main actor (required by
+    /// `ImageRenderer`), then encodes the 1080×1350 PNG off the main thread
+    /// via thread-safe ImageIO (`CGImageDestination`).
+    private func renderPNGData() async -> Data? {
         let renderer = ImageRenderer(content: card)
         renderer.scale = 1
         renderer.proposedSize = ProposedViewSize(size)
         guard let cgImage = renderer.cgImage else { return nil }
-        return NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:])
+        return await Task.detached(priority: .userInitiated) {
+            let data = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(
+                data as CFMutableData,
+                UTType.png.identifier as CFString,
+                1,
+                nil
+            ) else {
+                return nil
+            }
+            CGImageDestinationAddImage(destination, cgImage, nil)
+            guard CGImageDestinationFinalize(destination) else { return nil }
+            return data as Data
+        }.value
     }
 
     private func save() {
-        guard let data = pngData() else { return feedback = "Couldn't draw the card." }
+        guard !isExporting else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
         panel.nameFieldStringValue = fileName
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            try data.write(to: url)
-            feedback = "Saved \(url.lastPathComponent)"
-        } catch {
-            feedback = "Couldn't save: \(error.localizedDescription)"
+        isExporting = true
+        exportTask?.cancel()
+        exportTask = Task { @MainActor in
+            defer { isExporting = false }
+            guard let data = await renderPNGData(), !Task.isCancelled else {
+                if !Task.isCancelled { feedback = "Couldn't draw the card." }
+                return
+            }
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try data.write(to: url, options: .atomic)
+                }.value
+                guard !Task.isCancelled else { return }
+                feedback = "Saved \(url.lastPathComponent)"
+            } catch {
+                guard !Task.isCancelled else { return }
+                feedback = "Couldn't save: \(error.localizedDescription)"
+            }
         }
     }
 
     private func copy() {
-        guard let data = pngData(), let image = NSImage(data: data) else { return feedback = "Couldn't draw the card." }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.writeObjects([image])
-        feedback = "Copied. Paste it into a post or a message."
+        guard !isExporting else { return }
+        isExporting = true
+        exportTask?.cancel()
+        exportTask = Task { @MainActor in
+            defer { isExporting = false }
+            guard let data = await renderPNGData(), !Task.isCancelled, let image = NSImage(data: data) else {
+                if !Task.isCancelled { feedback = "Couldn't draw the card." }
+                return
+            }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.writeObjects([image])
+            feedback = "Copied. Paste it into a post or a message."
+        }
     }
 
     private func share() {
-        guard let data = pngData() else { return feedback = "Couldn't draw the card." }
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("OrttaaiShare", isDirectory: true)
-        let url = folder.appendingPathComponent(fileName)
-        do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try data.write(to: url, options: .atomic)
-        } catch {
-            return feedback = "Couldn't prepare the card: \(error.localizedDescription)"
+        guard !isExporting else { return }
+        isExporting = true
+        let name = fileName
+        exportTask?.cancel()
+        exportTask = Task { @MainActor in
+            defer { isExporting = false }
+            guard let data = await renderPNGData(), !Task.isCancelled else {
+                if !Task.isCancelled { feedback = "Couldn't draw the card." }
+                return
+            }
+            let url: URL
+            do {
+                url = try await Task.detached(priority: .userInitiated) {
+                    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("OrttaaiShare", isDirectory: true)
+                    let target = folder.appendingPathComponent(name)
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    try data.write(to: target, options: .atomic)
+                    return target
+                }.value
+            } catch {
+                guard !Task.isCancelled else { return }
+                feedback = "Couldn't prepare the card: \(error.localizedDescription)"
+                return
+            }
+            guard !Task.isCancelled, let view = anchor.view, view.window != nil else { return }
+            NSSharingServicePicker(items: [url]).show(relativeTo: view.bounds, of: view, preferredEdge: .minY)
         }
-        guard let view = anchor.view else { return }
-        NSSharingServicePicker(items: [url]).show(relativeTo: view.bounds, of: view, preferredEdge: .minY)
     }
 }
 

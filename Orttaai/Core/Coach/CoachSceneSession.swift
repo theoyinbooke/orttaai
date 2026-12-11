@@ -77,6 +77,7 @@ final class CoachSceneSession: ObservableObject {
     private var speechTask: Task<Void, Never>?
     private var moodTask: Task<Void, Never>?
     private var noteTask: Task<Void, Never>?
+    private var noteGeneration = 0
     private var isEnding = false
     private var judgeWarmed = false
     private var lastLiveReplyPublish: CFAbsoluteTime = 0
@@ -103,7 +104,7 @@ final class CoachSceneSession: ObservableObject {
             return
         }
         guard installed.contains(setup.sceneModel) else {
-            phase = .failed("\(setup.sceneModel) isn't installed. Pick a scene partner in Cast › Models.")
+            phase = .failed("\(setup.sceneModel) isn't installed. Pick a scene partner in Coaches & models.")
             return
         }
         // Warm the speech model and the LLM partner in parallel while the
@@ -218,7 +219,7 @@ final class CoachSceneSession: ObservableObject {
         }
         notice = nil
         do {
-            try recorder.startPracticeRecording()
+            try recorder.startPracticeRecording(monitorVoice: handsFree)
             let started = Date()
             phase = .recording(started: started)
             detector = TurnDetector(pause: 0.65, patience: 12, calibration: 0.18, onset: 0.14)
@@ -236,7 +237,7 @@ final class CoachSceneSession: ObservableObject {
                         limitFrom = elapsed
                     }
                     if self.handsFree {
-                        switch self.detector.feed(level: level, at: elapsed) {
+                        switch self.detector.feed(level: level, at: elapsed, speechDetected: recorder.practiceSpeechDetected()) {
                         case .started where self.partnerSpeaking:
                             // You started talking: the partner gives way immediately.
                             self.cancelActivePartnerTurn(keepPartialReply: true)
@@ -465,14 +466,32 @@ final class CoachSceneSession: ObservableObject {
         let transcript = turns.map { "\($0.speaker == .you ? "Speaker" : scene.partnerName): \($0.text)" }.joined(separator: "\n")
         let setup = CoachModels.current()
 
+        let judgedQuestions: [CoachQuestion] = scene.track.checks.compactMap {
+            if case .judged(let question) = $0 { return question }
+            return nil
+        }
+        var batchedVerdicts: [CoachQuestion: (answer: JudgeAnswer, confidence: Double)] = [:]
+        if !judgedQuestions.isEmpty, CoachModels.judgeTrusted(setup) {
+            let label = judgedQuestions.count == 1
+                ? "Checking: \(judgedQuestions[0].label.lowercased())…"
+                : "Checking \(judgedQuestions.count) skills…"
+            phase = .scoring(label)
+            batchedVerdicts = await CoachModels.judgeBatch(
+                questions: judgedQuestions,
+                text: written,
+                context: "In a conversation: \(scene.goal)",
+                setup: setup
+            )
+            guard !cancelled else { return }
+        }
+
         var results: [CheckResult] = []
         for check in scene.track.checks {
             switch check {
             case .counted(let count):
                 results.append(.counted(count, measures))
             case .judged(let question):
-                phase = .scoring("Checking: \(question.label.lowercased())…")
-                let verdict = await CoachModels.judge(question, text: written, context: "In a conversation: \(scene.goal)", setup: setup)
+                let verdict = batchedVerdicts[question]
                 results.append(CheckResult(check: check, answer: verdict?.answer, confidence: verdict?.confidence))
             case .goal:
                 break
@@ -480,6 +499,7 @@ final class CoachSceneSession: ObservableObject {
         }
         phase = .scoring("Checking the goal…")
         let goal = await CoachModels.judge(questionText: scene.goalQuestion, text: transcript, context: "\(scene.partnerName), \(scene.partnerRole.lowercased())", setup: setup)
+        guard !cancelled else { return }
         results.append(CheckResult(check: .goal(scene.id), answer: goal?.answer, confidence: goal?.confidence))
 
         let score = CoachScore.score(results)
@@ -510,16 +530,53 @@ final class CoachSceneSession: ObservableObject {
         let prompt = persona.notePrompt(skill: skill, results: results, facts: facts, score: score)
         let allowed = CoachNoteGuard.allowedNumbers(from: numbers)
         noteTask?.cancel()
+        noteGeneration &+= 1
+        let generation = noteGeneration
         noteTask = Task { @MainActor [weak self] in
-            let generated = await CoachModels.note(prompt: prompt, allowed: allowed, setup: setup)
-            guard !Task.isCancelled, let self, case .ended(var current) = self.phase,
-                  current.plan.id == result.plan.id else { return }
-            if let generated {
-                current.note = generated
-                self.phase = .ended(current)
+            let streamState = OSAllocatedUnfairLock(initialState: (finished: false, nextSeq: 0))
+            var lastAppliedSeq = 0
+            let generated = await withTaskCancellationHandler {
+                await CoachModels.noteStream(prompt: prompt, allowed: allowed, setup: setup) { partial in
+                    let seq: Int? = streamState.withLock { state in
+                        guard !state.finished else { return nil }
+                        state.nextSeq += 1
+                        return state.nextSeq
+                    }
+                    guard let seq else { return }
+                    Task { @MainActor [weak self] in
+                        guard !streamState.withLock({ $0.finished }),
+                              let self, !self.cancelled, self.noteGeneration == generation,
+                              seq > lastAppliedSeq,
+                              case .ended(var current) = self.phase,
+                              current.plan.id == result.plan.id else { return }
+                        lastAppliedSeq = seq
+                        current.note = partial
+                        self.phase = .ended(current)
+                    }
+                }
+            } onCancel: {
+                streamState.withLock { $0.finished = true }
             }
+            streamState.withLock { $0.finished = true }
+            guard !Task.isCancelled, let self, !self.cancelled, self.noteGeneration == generation,
+                  case .ended(var current) = self.phase,
+                  current.plan.id == result.plan.id else { return }
+            current.note = generated ?? fallback
+            self.phase = .ended(current)
             if CoachPreferences.readsAloud {
                 CoachVoice.shared.speak(current.note)
+            }
+            if let tighter = await CoachModels.tighterVersion(
+                text: written,
+                skill: self.skill,
+                instruction: self.scene.goal,
+                setup: setup
+            ) {
+                guard !Task.isCancelled, !self.cancelled, self.noteGeneration == generation,
+                      case .ended(var updated) = self.phase,
+                      updated.plan.id == result.plan.id else { return }
+                updated.tighterVersion = tighter
+                self.phase = .ended(updated)
             }
         }
     }
@@ -544,6 +601,7 @@ final class CoachSceneSession: ObservableObject {
 
     func cancel() {
         cancelled = true
+        noteGeneration &+= 1
         partnerTask?.cancel()
         partnerTask = nil
         speechTask?.cancel()
