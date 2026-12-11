@@ -52,7 +52,7 @@ struct TextSettingsView: View {
             SettingsCard("Voice Editing") {
                 SettingsToggleRow(
                     title: "Edit Selection with Voice",
-                    info: "Select text, press the edit shortcut, and say how to change it, like \u{201C}make this more formal\u{201D}. With nothing selected, the edit shortcut works on your last dictation. Uses the local model on Ollama or LM Studio set in Model › AI Features. S1-mini can only polish.",
+                    info: "Select text, press the edit shortcut, and say how to change it, like \u{201C}make this more formal\u{201D}. With nothing selected, the edit shortcut works on your last dictation. Runs on OrttaKey Polish Pro v3 on this Mac (or the local model on Ollama or LM Studio when using S1-mini or Local LLM).",
                     isOn: $editCommandsEnabled
                 )
 

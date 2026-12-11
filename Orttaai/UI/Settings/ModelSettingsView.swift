@@ -811,7 +811,7 @@ struct ModelSettingsView: View {
     private var polishCard: some View {
         SettingsCard(
             "Text Polish",
-            info: "Fixes grammar and punctuation in each dictation with a language model before it's inserted. Voice editing always uses the local model on Ollama or LM Studio, since S1-mini can only polish."
+            info: "Fixes grammar and punctuation in each dictation with a language model before it's inserted. OrttaKey Polish Pro v3 handles both polish and voice editing on this Mac; S1-mini and Apple Intelligence use the local model on Ollama or LM Studio for voice editing."
         ) {
             SettingsToggleRow(
                 title: "Local Text Polish",
