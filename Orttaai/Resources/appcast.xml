@@ -6,6 +6,15 @@
         <description>Most recent changes with links to updates.</description>
         <language>en</language>
         <item>
+            <title>1.25.0</title>
+            <pubDate>Sat, 12 Dec 2026 15:16:09 -0600</pubDate>
+            <link>https://github.com/theoyinbooke/orttaai</link>
+            <sparkle:version>1.25.0</sparkle:version>
+            <sparkle:shortVersionString>1.25.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.6</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/theoyinbooke/orttaai/releases/download/v1.25.0/Orttaai-1.25.0.dmg" length="41544966" type="application/octet-stream" sparkle:edSignature="vWoGwkz8McdUhqe/WgMdstqLC5dCrkUfWO025j13er3PfCEr4FcJ920VM6X91LWSgiHVl8w++DVlrR9fNfiPCg==" />
+        </item>
+        <item>
             <title>1.24.0</title>
             <pubDate>Thu, 10 Dec 2026 18:49:58 -0600</pubDate>
             <link>https://github.com/theoyinbooke/orttaai</link>
@@ -22,15 +31,6 @@
             <sparkle:shortVersionString>1.23.1</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.6</sparkle:minimumSystemVersion>
             <enclosure url="https://github.com/theoyinbooke/orttaai/releases/download/v1.23.1/Orttaai-1.23.1.dmg" length="40853472" type="application/octet-stream" sparkle:edSignature="Xdu6VB9MIQUoNpMEZEthds821uLM/Pjasc5vb2A+IfJPPFDKZPxzQg+WiaZzH5Ar67qsj+2CM8y3bVABLDz6AQ==" />
-        </item>
-        <item>
-            <title>1.23.0</title>
-            <pubDate>Wed, 25 Nov 2026 13:51:48 -0600</pubDate>
-            <link>https://github.com/theoyinbooke/orttaai</link>
-            <sparkle:version>1.23.0</sparkle:version>
-            <sparkle:shortVersionString>1.23.0</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.6</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/theoyinbooke/orttaai/releases/download/v1.23.0/Orttaai-1.23.0.dmg" length="40784503" type="application/octet-stream" sparkle:edSignature="5UTzY8LHvFrl/sKhTkh2LfPjgx4dcfTxqPQb0BkOCic+oM7XNi8NRpQEvBIpzy1Jsq/VBr5EIu/fL/togH+nAw==" />
         </item>
     </channel>
 </rss>
