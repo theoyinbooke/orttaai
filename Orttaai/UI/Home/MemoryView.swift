@@ -7,7 +7,6 @@ import AppKit
 private enum MemorySubsection: String, CaseIterable, Identifiable {
     case dictionary
     case snippets
-    case suggestions
 
     var id: String { rawValue }
 
@@ -15,7 +14,6 @@ private enum MemorySubsection: String, CaseIterable, Identifiable {
         switch self {
         case .dictionary: return "character.book.closed"
         case .snippets: return "text.badge.plus"
-        case .suggestions: return "lightbulb"
         }
     }
 
@@ -23,7 +21,6 @@ private enum MemorySubsection: String, CaseIterable, Identifiable {
         switch self {
         case .dictionary: return "Dictionary"
         case .snippets: return "Snippets"
-        case .suggestions: return "Suggestions"
         }
     }
 
@@ -31,7 +28,6 @@ private enum MemorySubsection: String, CaseIterable, Identifiable {
         switch self {
         case .dictionary: return "No dictionary entries"
         case .snippets: return "No snippets yet"
-        case .suggestions: return "No pending suggestions"
         }
     }
 
@@ -39,17 +35,19 @@ private enum MemorySubsection: String, CaseIterable, Identifiable {
         switch self {
         case .dictionary: return "Add common terms, names, and preferred spellings."
         case .snippets: return "Save short triggers for long text you repeat often."
-        case .suggestions: return "Fix a misheard name right after dictating it and it appears here, or run Analyze History."
         }
     }
 }
 
 struct MemoryView: View {
-    /// Set by a "Learned a word" toast to open on Suggestions.
+    /// Set by a "Learned a word" toast to open on Dictionary with Suggestions expanded.
     var openSuggestions: Binding<Bool> = .constant(false)
     @State private var viewModel = MemoryViewModel()
     @State private var subsection: MemorySubsection = .dictionary
     @State private var searchText = ""
+    @State private var isSuggestionsExpanded = false
+    @State private var didInitializeSuggestionsDisclosure = false
+    @State private var isDictionaryExpanded = true
     @State private var pendingDeleteDictionaryEntry: DictionaryEntry?
     @State private var pendingDeleteSnippetEntry: SnippetEntry?
 
@@ -73,8 +71,6 @@ struct MemoryView: View {
                             dictionaryContent
                         case .snippets:
                             snippetsContent
-                        case .suggestions:
-                            suggestionsContent
                         }
                     }
                 }
@@ -98,9 +94,27 @@ struct MemoryView: View {
         }
         .onAppear {
             viewModel.load()
+            if !didInitializeSuggestionsDisclosure {
+                isSuggestionsExpanded = !viewModel.pendingSuggestions.isEmpty
+                didInitializeSuggestionsDisclosure = true
+            }
             showSuggestionsIfAsked()
         }
         .onChange(of: openSuggestions.wrappedValue) { _, _ in showSuggestionsIfAsked() }
+        .onChange(of: viewModel.pendingSuggestions.count) { oldCount, newCount in
+            if oldCount == 0 && newCount > 0 {
+                isSuggestionsExpanded = true
+            }
+        }
+        .onChange(of: searchText) { _, newValue in
+            guard subsection == .dictionary, !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            if !filteredSuggestions.isEmpty {
+                isSuggestionsExpanded = true
+            }
+            if !filteredDictionaryEntries.isEmpty {
+                isDictionaryExpanded = true
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .editChecksDidChange)) { _ in viewModel.load() }
         .onReceive(NotificationCenter.default.publisher(for: .personalMemoryDidChange)) { _ in viewModel.load() }
         .onChange(of: subsection) { _, _ in
@@ -239,9 +253,12 @@ struct MemoryView: View {
                 )
             }
 
-            SettingsCard(
+            suggestionsCard
+
+            collapsibleCard(
                 "Dictionary",
-                info: "What speech recognition hears, and how Orttaai should write it."
+                info: "What speech recognition hears, and how Orttaai should write it.",
+                isExpanded: $isDictionaryExpanded
             ) {
                 countChip(active: viewModel.dictionaryEntries.filter(\.isActive).count, total: viewModel.dictionaryEntries.count)
             } content: {
@@ -490,78 +507,157 @@ struct MemoryView: View {
 
     private func showSuggestionsIfAsked() {
         guard openSuggestions.wrappedValue else { return }
-        subsection = .suggestions
+        subsection = .dictionary
+        isSuggestionsExpanded = true
         openSuggestions.wrappedValue = false
     }
 
     // MARK: - Suggestions
 
-    private var suggestionsContent: some View {
-        VStack(alignment: .leading, spacing: Spacing.md) {
-            SettingsCard {
-                SettingsToggleRow(
-                    title: "Learn from My Edits",
-                    info: "When you fix a name or term right after dictating it, Orttaai suggests it here as a dictionary word. Only the word pair is kept, never the text around it, and password fields are never read.",
-                    isOn: $learnFromEditsEnabled
-                )
-
-                if AppleIntelligencePolishProcessor.isModelAvailable {
-                    SettingsDivider()
-
-                    SettingsToggleRow(
-                        title: "Prefer Apple AI for Suggestions",
-                        info: "Uses Apple's on-device model to propose dictionary words and snippets from your history.",
-                        isOn: $aiSuggestionsEnabled
-                    )
-                }
-            }
-
-            if learnFromEditsEnabled {
-                editChecksCard
-            }
-
-            SettingsCard(
-                "Suggestions",
-                info: "Words and phrases found in your history that could become dictionary entries or snippets."
-            ) {
+    private var suggestionsCard: some View {
+        collapsibleCard(
+            "Suggestions",
+            info: "Words and phrases found from your edits or history that can become dictionary entries or snippets.",
+            isExpanded: $isSuggestionsExpanded
+        ) {
+            HStack(spacing: Spacing.sm) {
+                suggestionsCountChip
                 Button(viewModel.isAnalyzing ? "Analyzing…" : "Analyze History") {
+                    isSuggestionsExpanded = true
                     viewModel.analyzeHistory()
                 }
                 .buttonStyle(OrttaaiButtonStyle(.secondary, size: .small))
                 .disabled(viewModel.isAnalyzing)
-            } content: {
-                if filteredSuggestions.isEmpty {
-                    emptyState(
-                        title: searchText.isEmpty ? subsection.emptyTitle : "No suggestion matches",
-                        message: searchText.isEmpty ? subsection.emptyMessage : "Try a different search query.",
-                        systemImage: "brain"
-                    )
-                } else {
-                    tableHeader([("Type", 84), ("Heard as", nil), ("Suggested", nil), ("Confidence", 80), ("", 150)])
-                    LazyVStack(spacing: 0) {
-                        ForEach(filteredSuggestions, id: \.id) { suggestion in
-                            SettingsDivider()
-                            suggestionRow(suggestion)
-                        }
+            }
+        } content: {
+            if filteredSuggestions.isEmpty {
+                emptyState(
+                    title: searchText.isEmpty ? "No pending suggestions" : "No suggestion matches",
+                    message: searchText.isEmpty
+                        ? "Fix a misheard name right after dictating it and it appears here, or run Analyze History."
+                        : "Try a different search query.",
+                    systemImage: "brain"
+                )
+            } else {
+                tableHeader([("Type", 84), ("Heard as", nil), ("Suggested", nil), ("Confidence", 80), ("", 150)])
+                LazyVStack(spacing: 0) {
+                    ForEach(filteredSuggestions, id: \.id) { suggestion in
+                        SettingsDivider()
+                        suggestionRow(suggestion)
                     }
-                    .padding(.bottom, Spacing.xs)
                 }
+                .padding(.bottom, Spacing.xs)
+            }
+
+            SettingsDivider()
+                .padding(.top, Spacing.xs)
+
+            SettingsToggleRow(
+                title: "Learn from My Edits",
+                info: "When you fix a name or term right after dictating it, Orttaai suggests it here as a dictionary word. Only the word pair is kept, never the text around it, and password fields are never read.",
+                isOn: $learnFromEditsEnabled
+            )
+
+            if AppleIntelligencePolishProcessor.isModelAvailable {
+                SettingsDivider()
+
+                SettingsToggleRow(
+                    title: "Prefer Apple AI for Suggestions",
+                    info: "Uses Apple's on-device model to propose dictionary words and snippets from your history.",
+                    isOn: $aiSuggestionsEnabled
+                )
+            }
+
+            if learnFromEditsEnabled {
+                SettingsDivider()
+                editChecksInlineSection
             }
         }
     }
 
+    private var suggestionsCountChip: some View {
+        let count = viewModel.pendingSuggestions.count
+        return Text(count == 0 ? "0 pending" : "\(count) pending")
+            .font(.Orttaai.caption.monospacedDigit().weight(count > 0 ? .semibold : .regular))
+            .foregroundStyle(count > 0 ? Color.Orttaai.accent : Color.Orttaai.textTertiary)
+            .padding(.horizontal, count > 0 ? 7 : 0)
+            .padding(.vertical, count > 0 ? 2 : 0)
+            .background(
+                Capsule()
+                    .fill(count > 0 ? Color.Orttaai.accentSubtle : Color.clear)
+            )
+    }
+
+    private func collapsibleCard<Accessory: View, Content: View>(
+        _ title: String,
+        info: String? = nil,
+        isExpanded: Binding<Bool>,
+        @ViewBuilder accessory: () -> Accessory,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: Spacing.sm) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        isExpanded.wrappedValue.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: isExpanded.wrappedValue ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Color.Orttaai.textTertiary)
+                            .frame(width: 12)
+                        Text(title)
+                            .font(.Orttaai.subheading)
+                            .foregroundStyle(Color.Orttaai.textPrimary)
+                            .lineLimit(1)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityLabel(isExpanded.wrappedValue ? "Collapse \(title)" : "Expand \(title)")
+
+                if let info {
+                    InfoButton(title: title, text: info)
+                }
+
+                Spacer(minLength: Spacing.sm)
+                accessory()
+            }
+            .frame(minHeight: 26)
+            .padding(.bottom, isExpanded.wrappedValue ? Spacing.xs : 0)
+
+            if isExpanded.wrappedValue {
+                content()
+            }
+        }
+        .padding(.horizontal, Spacing.md)
+        .padding(.vertical, Spacing.sm + 2)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .dashboardCard()
+    }
+
     /// The last few dictations Learn from My Edits looked at, and what it
     /// found: so the feature can be seen working. Never any text.
-    private var editChecksCard: some View {
-        SettingsCard(
-            "Learning from your edits",
-            info: "After each dictation, Orttaai watches the same text box for about a minute. If you fix a misheard name or term in what you dictated, the fix appears below as a suggestion. Rewording and ordinary typos don't count. Only the outcome is kept here, never the text."
-        ) {
+    private var editChecksInlineSection: some View {
+        VStack(alignment: .leading, spacing: Spacing.xs) {
+            HStack(spacing: 5) {
+                Text("Recent edit checks")
+                    .font(.Orttaai.caption.weight(.semibold))
+                    .foregroundStyle(Color.Orttaai.textTertiary)
+                InfoButton(
+                    title: "Learning from your edits",
+                    text: "After each dictation, Orttaai watches the same text box for about a minute. If you fix a misheard name or term in what you dictated, the fix appears above as a suggestion. Rewording and ordinary typos don't count. Only the outcome is kept here, never the text."
+                )
+            }
+            .padding(.top, Spacing.xs)
+
             if viewModel.editChecks.isEmpty {
                 Text("Nothing checked yet. Dictate into any app; if you then fix a misheard name in the same box, Orttaai will notice.")
                     .font(.Orttaai.secondary)
                     .foregroundStyle(Color.Orttaai.textSecondary)
-                    .padding(.vertical, Spacing.sm)
+                    .padding(.vertical, Spacing.xs)
             } else {
                 VStack(spacing: 0) {
                     ForEach(Array(viewModel.editChecks.enumerated()), id: \.element.id) { index, check in

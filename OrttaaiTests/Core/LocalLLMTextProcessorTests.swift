@@ -189,9 +189,11 @@ final class LocalLLMTextProcessorTests: XCTestCase {
         XCTAssertEqual(client.generateCallCount, 0)
     }
 
-    func testS1MiniIsTheDefaultPolishEngine() {
+    func testPolishProV3IsTheDefaultPolishEngine() {
         UserDefaults.standard.removeObject(forKey: "polishEngine")
-        XCTAssertTrue(AppSettings().usesS1MiniPolish)
+        let settings = AppSettings()
+        XCTAssertTrue(settings.usesPolishProV3)
+        XCTAssertFalse(settings.usesS1MiniPolish)
     }
 
     func testDisabledPolishNeverContactsTheProvider() async throws {

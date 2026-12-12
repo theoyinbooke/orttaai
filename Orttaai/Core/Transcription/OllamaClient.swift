@@ -24,6 +24,16 @@ struct OllamaPullProgress: Sendable {
 struct OllamaCatalogModel: Sendable, Identifiable {
     let name: String
     let sizeBytes: Int64?
+    /// What to pass to `POST /api/pull`. Defaults to `name` for Ollama; for
+    /// Forge this holds the Hugging Face repo spec (e.g. `mlx-community/Qwen3-1.7B-4bit`)
+    /// while `name` holds the local model ID (`Qwen3-1.7B-4bit`).
+    let downloadSpec: String
+
+    init(name: String, sizeBytes: Int64?, downloadSpec: String? = nil) {
+        self.name = name
+        self.sizeBytes = sizeBytes
+        self.downloadSpec = downloadSpec ?? name
+    }
 
     var id: String { name }
 }

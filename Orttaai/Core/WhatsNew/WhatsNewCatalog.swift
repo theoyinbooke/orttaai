@@ -39,6 +39,26 @@ nonisolated enum WhatsNewCatalog {
     static let maxDetailLength = 140
 
     static let releases: [WhatsNewRelease] = [
+        WhatsNewRelease(version: "1.25.0", items: [
+            WhatsNewItem(
+                id: "1.25.0-forge",
+                title: "Forge in one click",
+                detail: "Pick Forge in AI Features and Orttaai downloads, checks and runs this fast Metal 4 engine on your Mac for Chat AI and more.",
+                art: .symbol("cpu")
+            ),
+            WhatsNewItem(
+                id: "1.25.0-memory-suggestions",
+                title: "Suggestions beside your words",
+                detail: "Suggested words now sit above your Dictionary in Memory, so you can add a misheard name without switching tabs.",
+                art: .learning
+            ),
+            WhatsNewItem(
+                id: "1.25.0-pc-discovery",
+                title: "PCs find your Mac on Wi-Fi",
+                detail: "Windows and Linux PCs running Orttaai now find this Mac even on networks that block Bonjour, so Link connects first time.",
+                art: .symbol("wifi")
+            ),
+        ]),
         WhatsNewRelease(version: "1.24.0", items: [
             WhatsNewItem(
                 id: "1.24.0-polish-pro-v3",

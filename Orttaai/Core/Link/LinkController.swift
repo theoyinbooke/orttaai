@@ -51,6 +51,7 @@ final class LinkController {
     @ObservationIgnored private var server: LinkServer?
     @ObservationIgnored private var host: MacLinkHost?
     @ObservationIgnored private let bonjour = LinkBonjourAdvertiser()
+    @ObservationIgnored private let udpDiscovery = LinkUdpDiscoveryResponder()
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
     @ObservationIgnored private let pathMonitorQueue = DispatchQueue(label: "com.orttaai.link.pathMonitor", qos: .utility)
     @ObservationIgnored private var networkRefreshTask: Task<Void, Never>?
@@ -123,6 +124,7 @@ final class LinkController {
         server = nil
         host = nil
         bonjour.stop()
+        udpDiscovery.stop()
         session = nil
         linkingURL = nil
         state = .off
@@ -288,6 +290,7 @@ final class LinkController {
         guard let server, let port = await server.port else {
             lastAdvertisedState = nil
             bonjour.stop()
+            udpDiscovery.stop()
             return
         }
         let host = LinkMacNames.localHostName ?? ""
@@ -298,6 +301,15 @@ final class LinkController {
         }
         let record = await server.bonjourRecord(host: host, addresses: addresses, linking: linking)
         bonjour.advertise(name: computerName, port: port, record: record)
+        let udpHosts = addresses + (host.isEmpty ? [] : [host])
+        udpDiscovery.update(
+            id: server.macDeviceID,
+            name: computerName,
+            fingerprint: server.identity.fingerprint,
+            hosts: udpHosts,
+            port: port,
+            linking: linking
+        )
         lastAdvertisedState = nextState
     }
 }

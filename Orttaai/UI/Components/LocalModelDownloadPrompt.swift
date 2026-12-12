@@ -122,7 +122,16 @@ final class LocalModelDownloader: ObservableObject {
         if model == provider.recommendedEmbeddingDownload, let size = provider.recommendedEmbeddingSize {
             return size
         }
-        guard provider == .ollama, let bytes = OllamaClient.catalogSize(of: model) else { return nil }
+        let bytes: Int64?
+        switch provider {
+        case .ollama:
+            bytes = OllamaClient.catalogSize(of: model)
+        case .forge:
+            bytes = ForgeClient.catalogSize(of: model)
+        case .lmStudio:
+            bytes = nil
+        }
+        guard let bytes else { return nil }
         return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 

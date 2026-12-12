@@ -94,3 +94,181 @@ final class LinkBonjourAdvertiser: NSObject, NetServiceDelegate {
         published = nil
     }
 }
+
+/// Lightweight UDP LAN discovery responder on port 47822.
+///
+/// Windows PCs on the same Wi-Fi often miss mDNS multicast (`224.0.0.251:5353`)
+/// because of Windows Defender Firewall (Public Wi-Fi), `dnscache` port-5353
+/// contention, or router Ethernet-to-Wi-Fi multicast filtering. When a PC
+/// broadcasts `"ORTTAAI_PING_1"` to UDP 47822, this responder sends a direct
+/// unicast JSON reply back to the requester's socket (which stateful Windows
+/// Firewall allows automatically).
+///
+/// It answers only devices on this Mac's own networks (private, link-local,
+/// Tailscale and loopback IPv4 addresses), and at most
+/// `maxRepliesPerSecond` times a second, so it can't be used to send its
+/// reply to an address on the internet.
+nonisolated final class LinkUdpDiscoveryResponder: @unchecked Sendable {
+    static let port: UInt16 = 47822
+    private static let probePrefix = Data("ORTTAAI_PING_1".utf8)
+    /// Replies allowed in any one second, across all senders.
+    static let maxRepliesPerSecond = 20
+    /// Datagrams read per wake-up, so a flood can't hold the queue.
+    private static let maxReadsPerEvent = 64
+
+    private nonisolated struct ReplyPayload: Encodable {
+        let id: String
+        let name: String
+        let fp: String
+        let hosts: [String]
+        let port: Int
+        let linking: Bool
+    }
+
+    private let queue = DispatchQueue(label: "com.orttaai.link.udpDiscovery", qos: .utility)
+    private let lock = NSLock()
+    /// Guarded by `lock`.
+    private var payloadData: Data?
+    // Used only on `queue`.
+    private var sockFD: Int32 = -1
+    private var source: DispatchSourceRead?
+    private var replyWindowStart: UInt64 = 0
+    private var repliesInWindow = 0
+
+    func update(id: String, name: String, fingerprint: String, hosts: [String], port: Int, linking: Bool) {
+        let payload = ReplyPayload(
+            id: id,
+            name: name,
+            fp: fingerprint.lowercased(),
+            hosts: hosts,
+            port: port,
+            linking: linking
+        )
+        let encoded = try? JSONEncoder().encode(payload)
+        lock.lock()
+        payloadData = encoded
+        lock.unlock()
+        queue.async { [weak self] in
+            self?.ensureListening()
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        payloadData = nil
+        lock.unlock()
+        queue.async { [weak self] in
+            guard let self else { return }
+            // The source's cancel handler closes the socket once the source
+            // has stopped reading from it.
+            self.source?.cancel()
+            self.source = nil
+            self.sockFD = -1
+        }
+    }
+
+    /// Whether `address` belongs to this Mac's own networks: private
+    /// (10/8, 172.16/12, 192.168/16), link-local (169.254/16), carrier-grade
+    /// NAT as Tailscale uses (100.64/10) or loopback (127/8).
+    static func isLocalNetworkSender(_ address: in_addr) -> Bool {
+        let ip = UInt32(bigEndian: address.s_addr)
+        let first = ip >> 24
+        let second = (ip >> 16) & 0xFF
+        switch first {
+        case 10, 127: return true
+        case 172: return (16...31).contains(second)
+        case 192: return second == 168
+        case 169: return second == 254
+        case 100: return (64...127).contains(second)
+        default: return false
+        }
+    }
+
+    private func ensureListening() {
+        guard sockFD < 0 else { return }
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return }
+
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+
+        // Broadcasts reach only a socket bound to every address; the sender
+        // check in `drainIncoming` limits who gets an answer.
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = Self.port.bigEndian
+        addr.sin_addr = in_addr(s_addr: INADDR_ANY)
+
+        let bound = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0 else {
+            close(fd)
+            return
+        }
+
+        sockFD = fd
+        let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        src.setEventHandler { [weak self] in
+            self?.drainIncoming(fd: fd)
+        }
+        src.setCancelHandler {
+            close(fd)
+        }
+        src.resume()
+        source = src
+    }
+
+    private func drainIncoming(fd: Int32) {
+        guard fd == sockFD else { return }
+        var buf = [UInt8](repeating: 0, count: 256)
+        for _ in 0..<Self.maxReadsPerEvent {
+            var sender = sockaddr_storage()
+            var senderLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let n = withUnsafeMutablePointer(to: &sender) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    recvfrom(fd, &buf, buf.count, 0, sa, &senderLen)
+                }
+            }
+            if n <= 0 { break }
+            guard Data(buf[0..<n]).starts(with: Self.probePrefix),
+                  sender.ss_family == sa_family_t(AF_INET) else { continue }
+            let senderAddress = withUnsafePointer(to: &sender) { ptr in
+                ptr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+            }
+            guard Self.isLocalNetworkSender(senderAddress), takeReplyToken() else { continue }
+            lock.lock()
+            let reply = payloadData
+            lock.unlock()
+            guard let reply else { continue }
+            _ = reply.withUnsafeBytes { bytes in
+                withUnsafePointer(to: &sender) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        sendto(fd, bytes.baseAddress, bytes.count, 0, sa, senderLen)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Spends one of this second's replies, if any are left.
+    private func takeReplyToken() -> Bool {
+        let now = DispatchTime.now().uptimeNanoseconds
+        if now - replyWindowStart >= 1_000_000_000 {
+            replyWindowStart = now
+            repliesInWindow = 0
+        }
+        guard repliesInWindow < Self.maxRepliesPerSecond else { return false }
+        repliesInWindow += 1
+        return true
+    }
+}

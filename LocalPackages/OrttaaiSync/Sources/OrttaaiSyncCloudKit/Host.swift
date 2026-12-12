@@ -251,9 +251,16 @@ public actor CloudSyncEngineHost: CKSyncEngineDelegate {
             case .addPendingZoneSaves(let zones):
                 engine.state.add(pendingDatabaseChanges: zones.map { .saveZone(CKRecordZone(zoneID: RecordCodec.zoneID($0))) })
             case .fetchNow:
-                Task { try? await engine.fetchChanges() }
+                Task { [weak self] in
+                    guard let self, await self.isCurrentEngine(engine) else { return }
+                    try? await engine.fetchChanges()
+                }
             }
         }
+    }
+
+    private func isCurrentEngine(_ candidate: CKSyncEngine) -> Bool {
+        engine === candidate
     }
 
     // MARK: Translation

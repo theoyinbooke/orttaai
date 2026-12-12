@@ -208,6 +208,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        ForgeServiceManager.shared.stop()
         KeyboardShortcuts.removeHandler(for: .pushToTalk)
         KeyboardShortcuts.removeHandler(for: .editCommand)
         rightOptionRetryTask?.cancel()
@@ -734,6 +735,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         Task { @MainActor [weak self] in
             if let settings = self?.appState?.settings {
                 await LocalAIMigration.finishMigrationIfNeeded(settings: settings)
+                // Clears a Forge left behind by a crash, and starts Orttaai's
+                // Forge when it is the AI provider, before the prewarm needs it.
+                await ForgeServiceManager.shared.prepareAtLaunch(
+                    forgeIsProvider: settings.localLLMProvider == .forge,
+                    endpoint: settings.forgeEndpoint
+                )
             }
             self?.prewarmLocalLLMModelsIfNeeded()
         }

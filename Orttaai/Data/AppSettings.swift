@@ -274,11 +274,12 @@ final class AppSettings: ObservableObject {
     @AppStorage("decodingNoSpeechThreshold") var decodingNoSpeechThreshold: Double = DecodingPreferences.defaultNoSpeechThreshold
     @AppStorage("decodingWorkerCount") var decodingWorkerCount: Int = DecodingPreferences.defaultWorkerCount
 
-    // Local LLM (Ollama or LM Studio)
+    // Local LLM (Forge, Ollama, or LM Studio)
     // Provider choice and endpoints are device-specific and intentionally not
     // synced across Macs.
     @AppStorage("localLLMProvider") var localLLMProviderRaw: String = LocalLLMProviderKind.ollama.rawValue
     @AppStorage("lmStudioEndpoint") var lmStudioEndpoint: String = "http://127.0.0.1:1234"
+    @AppStorage("forgeEndpoint") var forgeEndpoint: String = "http://127.0.0.1:8080"
     /// Optional rewriting is off by default so the recognizer's final result
     /// remains authoritative. Users can opt in from Model settings.
     @AppStorage("localLLMPolishEnabled") var localLLMPolishEnabled: Bool = false
@@ -456,10 +457,15 @@ final class AppSettings: ObservableObject {
         return trimmed.isEmpty ? LocalLLMProviderKind.lmStudio.defaultEndpoint : trimmed
     }
 
+    var normalizedForgeEndpoint: String {
+        ForgeClient.normalizedEndpoint(forgeEndpoint)
+    }
+
     func endpoint(for kind: LocalLLMProviderKind) -> String {
         switch kind {
         case .ollama: return normalizedLocalLLMEndpoint
         case .lmStudio: return normalizedLMStudioEndpoint
+        case .forge: return normalizedForgeEndpoint
         }
     }
 

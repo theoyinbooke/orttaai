@@ -368,6 +368,9 @@ nonisolated final class CohereSpeechEngine: @unchecked Sendable {
         while tok != eosID && Int(pos) <= maxPos {
             tokens.append(tok)
             if Self.hasTrailingRepetitionLoop(tokens) {
+                // Keep one copy of the repeated unit, so a runaway loop never
+                // reaches the text.
+                tokens = Self.trimmingRepetitionTail(tokens)
                 break
             }
             bucket.inputIDBuffer.withUnsafeMutableBytes { ptr, _ in
@@ -390,26 +393,49 @@ nonisolated final class CohereSpeechEngine: @unchecked Sendable {
         }
     }
 
-    /// Stops degenerate decoder loops on pure noise/mic bumps when the same
-    /// 1..4-token pattern repeats 4 consecutive times.
-    static func hasTrailingRepetitionLoop(_ tokens: [Int]) -> Bool {
+    /// Consecutive copies of a `period`-token unit at the end of the decode
+    /// that mark a decoder loop (on pure noise or a mic bump). A single token
+    /// needs 8, so digit runs spelled one digit per piece ("555-5555",
+    /// "10000") and natural repeats ("no no no no") survive; a 2-token unit
+    /// needs 6; 3...6-token units need 4. Matches the Windows and Linux app.
+    static func loopCopies(period: Int) -> Int {
+        switch period {
+        case 1: return 8
+        case 2: return 6
+        default: return 4
+        }
+    }
+
+    /// The unit length (1...6 tokens) of a repetition loop the decode ends in.
+    static func repetitionLoopPeriod(_ tokens: [Int]) -> Int? {
         let n = tokens.count
-        for period in 1...4 {
-            let needed = period * 4
+        for period in 1...6 {
+            let needed = period * loopCopies(period: period)
             guard n >= needed else { continue }
+            let unitStart = n - period
             var repeated = true
-            let base = n - period
-            for k in 1..<4 {
-                let start = n - (k + 1) * period
-                for offset in 0..<period where tokens[start + offset] != tokens[base + offset] {
+            var copyStart = n - needed
+            while repeated && copyStart < unitStart {
+                for offset in 0..<period where tokens[copyStart + offset] != tokens[unitStart + offset] {
                     repeated = false
                     break
                 }
-                if !repeated { break }
+                copyStart += period
             }
-            if repeated { return true }
+            if repeated { return period }
         }
-        return false
+        return nil
+    }
+
+    static func hasTrailingRepetitionLoop(_ tokens: [Int]) -> Bool {
+        repetitionLoopPeriod(tokens) != nil
+    }
+
+    /// Cuts a repetition loop off the end of the decode, keeping one copy of
+    /// the repeated unit.
+    static func trimmingRepetitionTail(_ tokens: [Int]) -> [Int] {
+        guard let period = repetitionLoopPeriod(tokens) else { return tokens }
+        return Array(tokens.dropLast(period * (loopCopies(period: period) - 1)))
     }
 
     /// SentencePiece detokenizer with `<0xNN>` UTF-8 byte fallback.
@@ -419,7 +445,8 @@ nonisolated final class CohereSpeechEngine: @unchecked Sendable {
         for id in tokenIDs {
             guard id >= 0, id < vocab.count else { continue }
             let piece = vocab[id]
-            if piece.hasPrefix("<|") && piece.hasSuffix("|>") { continue }
+            // Pieces that stand for no text: `<|…|>` task tokens, `<unk>`, `<pad>`.
+            if piece == "<unk>" || piece == "<pad>" || (piece.hasPrefix("<|") && piece.hasSuffix("|>")) { continue }
             if piece.hasPrefix("<0x") && piece.hasSuffix(">") && piece.count == 6 {
                 let hex = piece.dropFirst(3).dropLast(1)
                 if let byte = UInt8(hex, radix: 16) {

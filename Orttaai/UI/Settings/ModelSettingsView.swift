@@ -65,6 +65,7 @@ struct ModelSettingsView: View {
     @AppStorage("aiProviderMigrationNotice") private var aiProviderMigrationNotice = ""
     @AppStorage("localLLMEndpoint") private var localLLMEndpoint = "http://127.0.0.1:11434"
     @AppStorage("lmStudioEndpoint") private var lmStudioEndpoint = "http://127.0.0.1:1234"
+    @AppStorage("forgeEndpoint") private var forgeEndpoint = "http://127.0.0.1:8080"
     @AppStorage("localLLMPolishModel") private var localLLMPolishModel = "gemma4:e2b"
     @AppStorage("polishEngine") private var polishEngine = "polishProV3"
     @AppStorage("localLLMPolishTimeoutMs") private var localLLMPolishTimeoutMs = 3_000
@@ -103,6 +104,7 @@ struct ModelSettingsView: View {
     /// Asks before a missing model is downloaded by the server, then runs
     /// what needed it.
     @StateObject private var modelDownloader = LocalModelDownloader()
+    @ObservedObject private var forgeService = ForgeServiceManager.shared
     @State private var semanticStats: SemanticMemoryStats?
     @State private var isIndexing = false
     @State private var indexMessage: String?
@@ -170,11 +172,18 @@ struct ModelSettingsView: View {
             loadInitialModels()
             normalizeAdvancedDecodingValues()
             normalizeLocalLLMSettings()
-            if localLLMPolishEnabled || localLLMInsightsEnabled {
+            if section == .ai || localLLMPolishEnabled || localLLMInsightsEnabled {
                 Task {
                     await checkOllamaAvailability()
-                    await warmEnabledOllamaModelsIfNeeded(silent: true)
+                    if localLLMPolishEnabled || localLLMInsightsEnabled {
+                        await warmEnabledOllamaModelsIfNeeded(silent: true)
+                    }
                 }
+            }
+        }
+        .onChange(of: section) { _, newSection in
+            if newSection == .ai, ollamaStatusReachable == nil {
+                Task { await checkOllamaAvailability() }
             }
         }
         .onChange(of: modelSortModeRaw) { _, _ in
@@ -715,12 +724,12 @@ struct ModelSettingsView: View {
     private var providerCard: some View {
         SettingsCard(
             "AI Provider",
-            info: "Where AI features run. Everything stays on your own hardware: Ollama, or LM Studio (which Bionic also runs). Cloud models are never used, even ones Ollama or LM Studio offer."
+            info: "Where AI features run. Everything stays on your own hardware: Forge (native Metal 4.0 engine built for Apple Silicon), Ollama, or LM Studio (which Bionic also runs). Cloud models are never used."
         ) {
             HStack(spacing: Spacing.sm) {
                 OrttaaiDropdown(
                     selection: providerBinding,
-                    options: LocalLLMProviderKind.allCases.map { .init($0, $0.displayName) },
+                    options: [LocalLLMProviderKind.forge, .ollama, .lmStudio].map { .init($0, $0.displayName) },
                     width: 150
                 )
 
@@ -733,7 +742,7 @@ struct ModelSettingsView: View {
                 ) {
                     Task { await checkOllamaAvailability() }
                 }
-                .disabled(isInstallingOllamaModel || isLoadingOllamaCatalog)
+                .disabled(isInstallingOllamaModel || isLoadingOllamaCatalog || forgeService.isWorking)
             }
         } content: {
             if !aiProviderMigrationNotice.isEmpty {
@@ -758,7 +767,11 @@ struct ModelSettingsView: View {
 
     @ViewBuilder
     private var localProviderRows: some View {
-        if ollamaStatusReachable == false {
+        if providerKind == .forge {
+            forgeRuntimeRows
+        }
+
+        if ollamaStatusReachable == false && !(providerKind == .forge && !forgeService.isInstalled && forgeService.isSupportedMac) {
             SettingsNotice(kind: .error, message: ollamaStatusMessage)
         }
 
@@ -790,7 +803,8 @@ struct ModelSettingsView: View {
                     isCheckingOllama ||
                     isInstallingOllamaModel ||
                     isLoadingOllamaCatalog ||
-                    isWarmingOllamaModels
+                    isWarmingOllamaModels ||
+                    forgeService.isWorking
                 )
             }
         }
@@ -1258,8 +1272,10 @@ struct ModelSettingsView: View {
 
                 Button {
                     Task {
-                        await installOllamaModel(named: model)
-                        await MainActor.run { onInstalled(model) }
+                        let installed = await installOllamaModel(named: model)
+                        if installed {
+                            await MainActor.run { onInstalled(model) }
+                        }
                     }
                 } label: {
                     if isInstallingOllamaModel && installingOllamaModelName == model {
@@ -1699,6 +1715,10 @@ struct ModelSettingsView: View {
         if localLLMEndpoint.isEmpty {
             localLLMEndpoint = "http://127.0.0.1:11434"
         }
+        forgeEndpoint = forgeEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        if forgeEndpoint.isEmpty {
+            forgeEndpoint = LocalLLMProviderKind.forge.defaultEndpoint
+        }
 
         localLLMPolishModel = sanitizeLocalLLMModel(localLLMPolishModel, fallback: "gemma4:e2b")
         localLLMInsightsModel = sanitizeLocalLLMModel(localLLMInsightsModel, fallback: "gemma4:e2b")
@@ -1727,11 +1747,103 @@ struct ModelSettingsView: View {
         switch providerKind {
         case .ollama: return localLLMEndpoint
         case .lmStudio: return lmStudioEndpoint
+        case .forge: return forgeEndpoint
         }
     }
 
     private var activeLLMEndpointBinding: Binding<String> {
-        providerKind == .ollama ? $localLLMEndpoint : $lmStudioEndpoint
+        switch providerKind {
+        case .ollama: return $localLLMEndpoint
+        case .lmStudio: return $lmStudioEndpoint
+        case .forge: return $forgeEndpoint
+        }
+    }
+
+    @ViewBuilder
+    private var forgeRuntimeRows: some View {
+        if let unsupportedReason = forgeService.unsupportedReason {
+            SettingsNotice(kind: .info, message: unsupportedReason)
+        } else if ollamaStatusReachable != true || forgeService.isWorking {
+            SettingsRow(
+                title: "Forge Engine",
+                info: "Native Apple Silicon Metal 4.0 inference engine with fast multi-model residency and persistent Radix prefix caching. Downloads the signed v\(ForgeServiceManager.releaseVersion) binary (\(ForgeServiceManager.releaseSizeLabel)) and runs locally."
+            ) {
+                HStack(spacing: Spacing.sm) {
+                    if forgeService.isWorking {
+                        ProgressView().controlSize(.small)
+                        Text(forgeService.statusMessage ?? "Working…")
+                            .font(.Orttaai.caption)
+                            .foregroundStyle(Color.Orttaai.textSecondary)
+                            .lineLimit(1)
+                    } else if forgeService.isInstalled {
+                        Button {
+                            Task {
+                                let started = await forgeService.start(endpoint: forgeEndpoint)
+                                if started {
+                                    await checkOllamaAvailability()
+                                }
+                            }
+                        } label: {
+                            Label("Start Forge", systemImage: "play.fill")
+                        }
+                        .buttonStyle(OrttaaiButtonStyle(.primary, size: .small))
+                        .disabled(isCheckingOllama)
+                    } else {
+                        Button {
+                            Task {
+                                let started = await forgeService.installAndStart(endpoint: forgeEndpoint)
+                                if started {
+                                    await checkOllamaAvailability()
+                                }
+                            }
+                        } label: {
+                            Label("Install & Start Forge (\(ForgeServiceManager.releaseSizeLabel))", systemImage: "arrow.down.circle.fill")
+                        }
+                        .buttonStyle(OrttaaiButtonStyle(.primary, size: .small))
+                        .disabled(isCheckingOllama)
+                    }
+                }
+            }
+
+            if let progress = forgeService.downloadProgress {
+                ProgressView(value: progress)
+                    .tint(Color.Orttaai.accent)
+                    .padding(.bottom, Spacing.xs)
+            }
+
+            if !forgeService.isInstalled && !forgeService.isWorking {
+                SettingsFootnote("Native Metal 4.0 inference engine for Apple Silicon — fast multi-model residency, Radix prefix caching, and built-in Hugging Face model downloads.")
+            }
+
+            SettingsDivider()
+        } else if forgeService.isManagedProcessRunning {
+            SettingsRow(
+                title: "Forge Engine",
+                info: "Running in the background on this Mac, managed by Orttaai."
+            ) {
+                HStack(spacing: Spacing.sm) {
+                    Label("Managed by Orttaai", systemImage: "checkmark.circle.fill")
+                        .font(.Orttaai.caption)
+                        .foregroundStyle(Color.Orttaai.success)
+                    Button("Stop") {
+                        Task {
+                            await forgeService.stopAndWait()
+                            await checkOllamaAvailability()
+                        }
+                    }
+                    .buttonStyle(OrttaaiButtonStyle(.secondary, size: .small))
+                    .disabled(forgeService.isWorking)
+                }
+            }
+
+            SettingsDivider()
+        }
+
+        if let forgeError = forgeService.errorMessage {
+            SettingsNotice(kind: .error, message: forgeError) {
+                forgeService.dismissError()
+            }
+        }
     }
 
     private func checkOllamaAvailability() async {
@@ -1777,26 +1889,35 @@ struct ModelSettingsView: View {
     }
 
     private func fetchOllamaLibraryModels() async {
+        let provider = providerKind
         await MainActor.run {
             isLoadingOllamaCatalog = true
-            ollamaCatalogMessage = "Loading curated lightweight models..."
+            ollamaCatalogMessage = "Loading curated models for \(provider.displayName)..."
         }
 
         do {
-            let catalog = try await LocalLLM.ollamaClient.fetchLibraryModels(limit: 80)
+            let catalog: [OllamaCatalogModel]
+            switch provider {
+            case .forge:
+                catalog = await LocalLLM.forgeClient.fetchLibraryModels(limit: 80)
+            case .ollama:
+                catalog = try await LocalLLM.ollamaClient.fetchLibraryModels(limit: 80)
+            case .lmStudio:
+                catalog = []
+            }
             await MainActor.run {
                 downloadableOllamaModels = catalog
                 if catalog.isEmpty {
-                    ollamaCatalogMessage = "No curated lightweight models configured."
+                    ollamaCatalogMessage = "No curated models configured."
                 } else {
-                    ollamaCatalogMessage = "Loaded \(catalog.count) curated models (all <= 5B)."
+                    ollamaCatalogMessage = "Loaded \(catalog.count) curated \(provider.displayName) models."
                     syncDownloadSelectionsFromCatalog()
                 }
             }
         } catch {
             await MainActor.run {
                 downloadableOllamaModels = []
-                ollamaCatalogMessage = "Could not load Ollama library models: \(error.localizedDescription)"
+                ollamaCatalogMessage = "Could not load \(provider.displayName) library models: \(error.localizedDescription)"
             }
         }
 
@@ -1836,18 +1957,20 @@ struct ModelSettingsView: View {
     /// dropdown always displays the active model without a separate text field.
     // MARK: - Recommended embedding model
 
-    /// nomic-embed-text: optional, downloaded and served by the user's own
-    /// server. Download when it's missing, Use when it's installed but not
-    /// chosen, In use when it is.
+    /// Recommended embedding model (`nomic-embed-text` for Ollama/LM Studio,
+    /// `Qwen3-Embedding-0.6B` for Forge): optional, downloaded and served by the
+    /// user's own server. Download when it's missing, Use when it's installed but
+    /// not chosen, In use when it is.
     @ViewBuilder
     private var recommendedEmbeddingRow: some View {
-        let installed = LocalLLMProviderKind.installedRecommendedEmbeddingModel(in: installedOllamaModels)
+        let recommendedName = providerKind.recommendedEmbeddingName
+        let installed = providerKind.installedRecommendedEmbeddingModel(in: installedOllamaModels)
         SettingsRow(
             title: "Recommended",
-            info: "nomic-embed-text finds related notes by meaning. It's optional: without it, semantic memory uses keywords. \(providerKind.displayName) downloads, stores and serves it; Orttaai doesn't host models."
+            info: "\(recommendedName) finds related notes by meaning. It's optional: without it, semantic memory uses keywords. \(providerKind.displayName) downloads, stores and serves it; Orttaai doesn't host models."
         ) {
             HStack(spacing: Spacing.sm) {
-                Text(LocalLLMProviderKind.recommendedEmbeddingName)
+                Text(recommendedName)
                     .font(.Orttaai.mono)
                     .foregroundStyle(Color.Orttaai.textSecondary)
 
@@ -1899,12 +2022,12 @@ struct ModelSettingsView: View {
     private func downloadRecommendedEmbeddingModel() async {
         let provider = providerKind
         await modelDownloader.run(
-            model: LocalLLMProviderKind.recommendedEmbeddingName,
+            model: provider.recommendedEmbeddingName,
             downloadName: provider.recommendedEmbeddingDownload,
             purpose: "Semantic memory"
         ) {
             await checkOllamaAvailability()
-            if let installed = LocalLLMProviderKind.installedRecommendedEmbeddingModel(in: installedOllamaModels) {
+            if let installed = provider.installedRecommendedEmbeddingModel(in: installedOllamaModels) {
                 useEmbeddingModel(installed)
             }
         }
@@ -2048,12 +2171,17 @@ struct ModelSettingsView: View {
         }
     }
 
-    private func installOllamaModel(named modelName: String) async {
+    @discardableResult
+    private func installOllamaModel(named modelName: String) async -> Bool {
         let normalizedModel = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedModel.isEmpty else {
-            ollamaInstallError = "Enter a model name before install (for example: gemma3:1b)."
-            return
+            ollamaInstallError = "Enter a model name before install."
+            return false
         }
+
+        let downloadSpec = downloadableOllamaModels.first { $0.name == normalizedModel }?.downloadSpec ?? normalizedModel
+        let client = activeLLMClient
+        let endpoint = activeLLMEndpoint
 
         await MainActor.run {
             normalizeLocalLLMSettings()
@@ -2065,11 +2193,11 @@ struct ModelSettingsView: View {
             ollamaInstallSuccessMessage = nil
         }
 
+        var succeeded = false
         do {
-            // Installs are Ollama-only; the button is hidden for LM Studio.
-            try await LocalLLM.ollamaClient.pullModel(
-                baseURLString: localLLMEndpoint,
-                model: normalizedModel
+            try await client.downloadModel(
+                baseURLString: endpoint,
+                model: downloadSpec
             ) { progress in
                 let message = formattedInstallMessage(progress)
                 Task { @MainActor in
@@ -2083,6 +2211,7 @@ struct ModelSettingsView: View {
                 ollamaInstallProgress = nil
                 ollamaInstallSuccessMessage = "Installed \(normalizedModel)."
             }
+            succeeded = true
             await checkOllamaAvailability()
         } catch {
             await MainActor.run {
@@ -2095,6 +2224,7 @@ struct ModelSettingsView: View {
             isInstallingOllamaModel = false
             installingOllamaModelName = nil
         }
+        return succeeded
     }
 
     private func formattedInstallMessage(_ progress: OllamaPullProgress) -> String {

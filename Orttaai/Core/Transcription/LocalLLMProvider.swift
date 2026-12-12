@@ -11,6 +11,8 @@ enum LocalLLMProviderKind: String, CaseIterable, Identifiable, Sendable {
     /// LM Studio's server, which Bionic (LM Studio's agent app) also runs:
     /// same port, same endpoints, same model library.
     case lmStudio = "lmstudio"
+    /// Forge: native Apple Silicon Metal 4.0 local inference engine.
+    case forge
 
     var id: String { rawValue }
 
@@ -18,6 +20,7 @@ enum LocalLLMProviderKind: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .ollama: return "Ollama"
         case .lmStudio: return "LM Studio"
+        case .forge: return "Forge"
         }
     }
 
@@ -25,32 +28,42 @@ enum LocalLLMProviderKind: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .ollama: return "http://127.0.0.1:11434"
         case .lmStudio: return "http://127.0.0.1:1234"
+        case .forge: return ForgeClient.defaultEndpoint
         }
     }
 
-    /// Whether models can be downloaded through the app. Ollama exposes
-    /// /api/pull; LM Studio manages downloads inside its own app.
-    var supportsModelInstall: Bool { self == .ollama }
+    /// Whether models can be downloaded through the app. Ollama and Forge expose
+    /// `/api/pull`; LM Studio manages downloads inside its own app.
+    var supportsModelInstall: Bool { self == .ollama || self == .forge }
 
     /// Whether the server accepts an explicit think on/off flag per request.
     /// LM Studio's OpenAI-compatible API has no equivalent; reasoning models
     /// decide for themselves there.
-    var supportsThinkFlag: Bool { self == .ollama }
+    var supportsThinkFlag: Bool { self == .ollama || self == .forge }
 }
 
-/// nomic-embed-text, the embedding model Orttaai recommends for semantic
-/// memory. Optional: without it, semantic memory falls back to keywords.
-/// The user's own server downloads, stores and serves it; Orttaai never
-/// hosts model files.
+/// The embedding model Orttaai recommends for semantic memory (`nomic-embed-text`
+/// on Ollama/LM Studio, `Qwen3-Embedding-0.6B` on Forge). Optional: without it,
+/// semantic memory falls back to keywords. The user's own server downloads,
+/// stores and serves it; Orttaai never hosts model files.
 extension LocalLLMProviderKind {
     static let recommendedEmbeddingName = "nomic-embed-text"
 
-    /// What to ask the server to download: Ollama's library name, or for LM
-    /// Studio the model's Hugging Face repository.
+    /// Display / local model ID for this provider's recommended embedding model.
+    var recommendedEmbeddingName: String {
+        switch self {
+        case .ollama, .lmStudio: return Self.recommendedEmbeddingName
+        case .forge: return "Qwen3-Embedding-0.6B"
+        }
+    }
+
+    /// What to ask the server to download: Ollama's library name, LM Studio's
+    /// Hugging Face URL, or Forge's Hugging Face repo ID.
     var recommendedEmbeddingDownload: String {
         switch self {
         case .ollama: return "nomic-embed-text"
         case .lmStudio: return "https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF"
+        case .forge: return "Qwen/Qwen3-Embedding-0.6B"
         }
     }
 
@@ -59,6 +72,7 @@ extension LocalLLMProviderKind {
         switch self {
         case .ollama: return "274 MB"
         case .lmStudio: return nil
+        case .forge: return "1.1 GB"
         }
     }
 
@@ -66,6 +80,19 @@ extension LocalLLMProviderKind {
     /// ("nomic-embed-text:latest", "text-embedding-nomic-embed-text-v1.5").
     static func installedRecommendedEmbeddingModel(in models: [String]) -> String? {
         models.first { $0.lowercased().contains(recommendedEmbeddingName) }
+    }
+
+    /// The installed recommended embedding model for this specific provider.
+    func installedRecommendedEmbeddingModel(in models: [String]) -> String? {
+        switch self {
+        case .ollama, .lmStudio:
+            return Self.installedRecommendedEmbeddingModel(in: models)
+        case .forge:
+            return models.first {
+                let lowered = $0.lowercased()
+                return lowered.contains("qwen3-embedding") || lowered.contains(Self.recommendedEmbeddingName)
+            }
+        }
     }
 }
 
@@ -253,11 +280,13 @@ extension LocalLLMServing {
 enum LocalLLM {
     static let ollamaClient = OllamaClient()
     static let lmStudioClient = LMStudioClient()
+    static let forgeClient = ForgeClient()
 
     static func client(for kind: LocalLLMProviderKind) -> any LocalLLMServing {
         switch kind {
         case .ollama: return ollamaClient
         case .lmStudio: return lmStudioClient
+        case .forge: return forgeClient
         }
     }
 }

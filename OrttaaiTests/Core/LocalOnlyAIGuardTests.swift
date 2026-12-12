@@ -24,13 +24,17 @@ final class LocalOnlyAIGuardTests: XCTestCase {
     /// The migration names the removed providers' settings to delete them.
     private let removedSymbolAllowList = ["Core/Transcription/LocalAIMigration.swift"]
 
-    /// The only files that may start a process: one opens System Settings,
-    /// the other asks the Tailscale app for this Mac's Tailscale name
-    /// (`tailscale status`), so Orttaai Link works away from home.
-    private let processAllowList = ["UI/Setup/PermissionStepView.swift", "Core/Link/LinkSystem.swift"]
+    /// The only files that may start a process: opening System Settings,
+    /// asking the Tailscale app for this Mac's Tailscale name (`tailscale status`),
+    /// and launching/extracting the signed local Forge inference binary on Apple Silicon.
+    private let processAllowList = [
+        "UI/Setup/PermissionStepView.swift",
+        "Core/Link/LinkSystem.swift",
+        "Core/Transcription/ForgeServiceManager.swift",
+    ]
 
     func testOnlyLocalProvidersExist() {
-        XCTAssertEqual(LocalLLMProviderKind.allCases.map(\.rawValue), ["ollama", "lmstudio"])
+        XCTAssertEqual(LocalLLMProviderKind.allCases.map(\.rawValue), ["ollama", "lmstudio", "forge"])
     }
 
     func testAppSourceHasNoCloudAI() throws {

@@ -36,6 +36,7 @@ enum LocalAIMigration {
         switch provider {
         case .ollama: return ["gemma4:e2b", "gemma4:e4b", "qwen3:1.7b", "qwen3.5:2b", "qwen3:0.6b"]
         case .lmStudio: return ["qwen3.5-2b", "qwen3.5-4b", "qwen3.5-0.8b", "google/gemma-3-4b", "qwen3-8b"]
+        case .forge: return ["Qwen3-1.7B-4bit", "LFM3-1.7B-MLX-4bit", "gemma-4-e4b-it-4bit", "Qwen4-35B-A3B-oQ4e-mtp"]
         }
     }
 
@@ -69,8 +70,14 @@ enum LocalAIMigration {
         if let ollama = models(.ollama), !ollama.isEmpty {
             return ProviderDecision(provider: .ollama, switched: true)
         }
+        if let forge = models(.forge), !forge.isEmpty {
+            return ProviderDecision(provider: .forge, switched: true)
+        }
         if models(.lmStudio) != nil {
             return ProviderDecision(provider: .lmStudio, switched: true)
+        }
+        if models(.forge) != nil {
+            return ProviderDecision(provider: .forge, switched: true)
         }
         return ProviderDecision(provider: .ollama, switched: true)
     }

@@ -188,7 +188,9 @@ final class CoachModelSetupCenter: ObservableObject {
         let setup = CoachModels.current()
         let client = LocalLLM.client(for: setup.provider)
         for model in missing {
-            guard setup.provider.supportsModelInstall else {
+            // Coach's starter models are Ollama library tags; only Ollama can
+            // download them by those names (Forge pulls Hugging Face repos).
+            guard setup.provider == .ollama else {
                 step = .failed("Download \(model.name) in \(setup.provider.displayName), then try again.")
                 return
             }

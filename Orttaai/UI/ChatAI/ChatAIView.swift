@@ -138,8 +138,8 @@ private struct ChatAIUploadedDocument: Identifiable, Equatable {
     }
 }
 
-private struct ChatAIStarterPrompt: Identifiable {
-    let id = UUID()
+struct ChatAIStarterPrompt: Identifiable, Equatable {
+    let id: String
     let title: String
     /// One line under the title saying what it does.
     let detail: String
@@ -148,9 +148,47 @@ private struct ChatAIStarterPrompt: Identifiable {
     let prefersMyTone: Bool
     /// Sends at once; otherwise the prompt seeds the composer to finish.
     var sendsImmediately = false
+
+    static func defaults(hasToneProfile: Bool) -> [ChatAIStarterPrompt] {
+        [
+            ChatAIStarterPrompt(
+                id: "polish-reply",
+                title: "Polish a reply",
+                detail: "Turn a rough idea into a clear message",
+                prompt: "Draft a polished, concise reply for this situation: ",
+                systemImage: "pencil.line",
+                prefersMyTone: false
+            ),
+            ChatAIStarterPrompt(
+                id: "rewrite-tone",
+                title: "Rewrite in my tone",
+                detail: hasToneProfile ? "Sounds like you, not a template" : "Builds on Tone of Voice in Analytics",
+                prompt: "Rewrite this in my tone while keeping it clear and natural: ",
+                systemImage: "person.wave.2",
+                prefersMyTone: true
+            ),
+            ChatAIStarterPrompt(
+                id: "search-dictation",
+                title: "Search my dictation",
+                detail: "Ask what you said about anything",
+                prompt: "What have I said about ",
+                systemImage: "magnifyingglass",
+                prefersMyTone: false
+            ),
+            ChatAIStarterPrompt(
+                id: "how-do-i-write",
+                title: "How do I write?",
+                detail: "Patterns from your recent dictation",
+                prompt: "Look at how I've been writing lately. What patterns, habits and favourite phrases stand out, and what could I tighten?",
+                systemImage: "text.magnifyingglass",
+                prefersMyTone: false,
+                sendsImmediately: true
+            ),
+        ]
+    }
 }
 
-private struct HiddenScrollbarTextView: NSViewRepresentable {
+struct HiddenScrollbarTextView: NSViewRepresentable {
     /// The same size as the placeholder and the rest of the composer.
     static let fontSize: CGFloat = 13
     /// One laid-out line, as the text view measures it.
@@ -159,6 +197,8 @@ private struct HiddenScrollbarTextView: NSViewRepresentable {
     @Binding var text: String
     /// The height the text needs, so the field can grow with it.
     var contentHeight: Binding<CGFloat> = .constant(0)
+    /// Increment to focus the text view and place the caret at the end.
+    var focusRequestID: Int = 0
     /// Return sends; Shift-Return inserts a new line.
     var onSubmit: () -> Void = {}
     /// Escape.
@@ -169,7 +209,8 @@ private struct HiddenScrollbarTextView: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scrollView = NSScrollView()
+        let initialSize = NSSize(width: 480, height: Self.lineHeight * 2)
+        let scrollView = NSScrollView(frame: NSRect(origin: .zero, size: initialSize))
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
         scrollView.hasVerticalScroller = false
@@ -178,32 +219,37 @@ private struct HiddenScrollbarTextView: NSViewRepresentable {
         scrollView.scrollerStyle = .overlay
         scrollView.verticalScrollElasticity = .allowed
 
-        let textView = NSTextView()
+        let textView = NSTextView(frame: NSRect(origin: .zero, size: initialSize))
         textView.delegate = context.coordinator
-        textView.string = text
         textView.drawsBackground = false
         textView.isRichText = false
         textView.importsGraphics = false
         textView.allowsUndo = true
         textView.disableWritingAssistance()
-        textView.font = NSFont.systemFont(ofSize: Self.fontSize)
+        let font = NSFont.systemFont(ofSize: Self.fontSize)
+        textView.font = font
         textView.textColor = NSColor.Orttaai.textPrimary
         textView.insertionPointColor = NSColor.Orttaai.textPrimary
+        textView.typingAttributes = [
+            .font: font,
+            .foregroundColor: NSColor.Orttaai.textPrimary,
+        ]
         textView.textContainerInset = NSSize(width: 0, height: 0)
         textView.textContainer?.lineFragmentPadding = 0
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.containerSize = NSSize(
-            width: scrollView.contentSize.width,
+            width: initialSize.width,
             height: CGFloat.greatestFiniteMagnitude
         )
         textView.isHorizontallyResizable = false
         textView.isVerticallyResizable = true
         textView.autoresizingMask = [.width]
-        textView.minSize = NSSize(width: 0, height: 0)
+        textView.minSize = NSSize(width: 0, height: Self.lineHeight)
         textView.maxSize = NSSize(
             width: CGFloat.greatestFiniteMagnitude,
             height: CGFloat.greatestFiniteMagnitude
         )
+        textView.string = text
 
         scrollView.documentView = textView
         context.coordinator.textView = textView
@@ -214,13 +260,52 @@ private struct HiddenScrollbarTextView: NSViewRepresentable {
         context.coordinator.onSubmit = onSubmit
         context.coordinator.onCancel = onCancel
         guard let textView = context.coordinator.textView else { return }
-        if textView.string != text {
-            textView.string = text
-            context.coordinator.reportHeight()
-        }
-        textView.font = NSFont.systemFont(ofSize: Self.fontSize)
+
+        let font = NSFont.systemFont(ofSize: Self.fontSize)
+        textView.font = font
         textView.textColor = NSColor.Orttaai.textPrimary
         textView.insertionPointColor = NSColor.Orttaai.textPrimary
+        textView.typingAttributes = [
+            .font: font,
+            .foregroundColor: NSColor.Orttaai.textPrimary,
+        ]
+
+        let viewport = scrollView.contentSize
+        let minHeight = max(viewport.height, Self.lineHeight)
+        if abs(textView.minSize.height - minHeight) > 0.5 {
+            textView.minSize = NSSize(width: 0, height: minHeight)
+        }
+        if viewport.width > 1, abs(textView.frame.width - viewport.width) > 0.5 {
+            textView.frame.size.width = viewport.width
+            textView.textContainer?.containerSize = NSSize(
+                width: viewport.width,
+                height: CGFloat.greatestFiniteMagnitude
+            )
+        }
+
+        if textView.string != text {
+            textView.string = text
+            let end = (text as NSString).length
+            textView.setSelectedRange(NSRange(location: end, length: 0))
+            textView.sizeToFit()
+            if textView.frame.height < minHeight {
+                textView.frame.size.height = minHeight
+            }
+            textView.needsDisplay = true
+            context.coordinator.reportHeight()
+        }
+
+        if focusRequestID != context.coordinator.lastHandledFocusRequestID {
+            context.coordinator.lastHandledFocusRequestID = focusRequestID
+            DispatchQueue.main.async { [weak scrollView, weak textView] in
+                guard let scrollView, let textView else { return }
+                scrollView.window?.makeFirstResponder(textView)
+                let end = (textView.string as NSString).length
+                textView.setSelectedRange(NSRange(location: end, length: 0))
+                textView.scrollRangeToVisible(textView.selectedRange())
+            }
+        }
+
         scrollView.hasVerticalScroller = false
         scrollView.hasHorizontalScroller = false
     }
@@ -230,6 +315,7 @@ private struct HiddenScrollbarTextView: NSViewRepresentable {
         var contentHeight: Binding<CGFloat>
         var onSubmit: () -> Void
         var onCancel: () -> Void
+        var lastHandledFocusRequestID: Int = 0
         weak var textView: NSTextView?
 
         init(text: Binding<String>, contentHeight: Binding<CGFloat>, onSubmit: @escaping () -> Void, onCancel: @escaping () -> Void) {
@@ -518,6 +604,8 @@ private final class ChatAIViewModel: ObservableObject {
     }
     private var voiceModelWarmupTask: Task<Void, Never>?
     private var didLoad = false
+    private var loadedProvider: LocalLLMProviderKind?
+    private var loadedEndpoint: String?
     /// The conversation a reply is being generated for (it may not be the
     /// selected one if the person switched chats meanwhile).
     private var inFlightConversationID: UUID?
@@ -602,42 +690,23 @@ private final class ChatAIViewModel: ObservableObject {
     }
 
     var starterPrompts: [ChatAIStarterPrompt] {
-        [
-            ChatAIStarterPrompt(
-                title: "Polish a reply",
-                detail: "Turn a rough idea into a clear message",
-                prompt: "Draft a polished, concise reply for this situation:",
-                systemImage: "pencil.line",
-                prefersMyTone: false
-            ),
-            ChatAIStarterPrompt(
-                title: "Rewrite in my tone",
-                detail: hasToneProfile ? "Sounds like you, not a template" : "Builds on Tone of Voice in Analytics",
-                prompt: "Rewrite this in my tone while keeping it clear and natural:",
-                systemImage: "person.wave.2",
-                prefersMyTone: true
-            ),
-            ChatAIStarterPrompt(
-                title: "Search my dictation",
-                detail: "Ask what you said about anything",
-                prompt: "What have I said about ",
-                systemImage: "magnifyingglass",
-                prefersMyTone: false
-            ),
-            ChatAIStarterPrompt(
-                title: "How do I write?",
-                detail: "Patterns from your recent dictation",
-                prompt: "Look at how I've been writing lately. What patterns, habits and favourite phrases stand out, and what could I tighten?",
-                systemImage: "text.magnifyingglass",
-                prefersMyTone: false,
-                sendsImmediately: true
-            ),
-        ]
+        ChatAIStarterPrompt.defaults(hasToneProfile: hasToneProfile)
     }
 
     func load() {
-        guard !didLoad else { return }
+        let currentProvider = settings.localLLMProvider
+        let currentEndpoint = settings.activeLocalLLMEndpoint
+        if didLoad {
+            if loadedProvider != currentProvider || loadedEndpoint != currentEndpoint {
+                loadedProvider = currentProvider
+                loadedEndpoint = currentEndpoint
+                Task { await refreshModels() }
+            }
+            return
+        }
         didLoad = true
+        loadedProvider = currentProvider
+        loadedEndpoint = currentEndpoint
         loadConversations()
         // Chats synced in from another Mac: take them, keeping a reply in
         // progress here.
@@ -855,6 +924,10 @@ private final class ChatAIViewModel: ObservableObject {
             streamingThought = nil
             thoughtShownAt = nil
             replyStartedAt = nil
+        }
+
+        if selectedModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            await refreshModels()
         }
 
         appendMessage(ChatAIMessage(role: .user, content: prompt), to: selectedConversationID)
@@ -1347,6 +1420,8 @@ struct ChatAIView: View {
     @State private var isHistorySearchOpen = false
     /// The draft's laid-out height; the field grows with it.
     @State private var draftHeight: CGFloat = 0
+    /// Bumped whenever the composer should grab focus (e.g. clicking a starter).
+    @State private var composerFocusRequestID: Int = 0
     @FocusState private var isHistorySearchFocused: Bool
     @State private var isSendHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1785,6 +1860,8 @@ struct ChatAIView: View {
                 Task {
                     await viewModel.sendMessage()
                 }
+            } else {
+                composerFocusRequestID += 1
             }
         } label: {
             HStack(spacing: 6) {
@@ -1927,6 +2004,7 @@ struct ChatAIView: View {
             HiddenScrollbarTextView(
                 text: $viewModel.draft,
                 contentHeight: $draftHeight,
+                focusRequestID: composerFocusRequestID,
                 onSubmit: {
                     if viewModel.isVoiceRecording {
                         viewModel.toggleVoiceInput()

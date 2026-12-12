@@ -89,7 +89,34 @@ final class ExpressEngineTests: XCTestCase {
         guard #available(macOS 15, *) else { throw XCTSkip("Express needs macOS 15") }
         XCTAssertFalse(CohereSpeechEngine.hasTrailingRepetitionLoop([1, 2, 3, 4, 5, 6]))
         XCTAssertFalse(CohereSpeechEngine.hasTrailingRepetitionLoop([10, 20, 10, 20, 10, 20]))
-        XCTAssertTrue(CohereSpeechEngine.hasTrailingRepetitionLoop([5, 7, 7, 7, 7]))
-        XCTAssertTrue(CohereSpeechEngine.hasTrailingRepetitionLoop([1, 2, 3, 2, 3, 2, 3, 2, 3]))
+        // One token: digit runs ("10000000") and "no no no no" survive; 8 copies is a loop.
+        XCTAssertFalse(CohereSpeechEngine.hasTrailingRepetitionLoop([5] + Array(repeating: 7, count: 7)))
+        XCTAssertTrue(CohereSpeechEngine.hasTrailingRepetitionLoop([5] + Array(repeating: 7, count: 8)))
+        // "555-5555" spelled one digit per piece.
+        XCTAssertFalse(CohereSpeechEngine.hasTrailingRepetitionLoop([5, 5, 5, 9, 5, 5, 5, 5]))
+        // Two tokens need 6 copies.
+        XCTAssertFalse(CohereSpeechEngine.hasTrailingRepetitionLoop([1] + Array([2, 3, 2, 3, 2, 3, 2, 3, 2, 3])))
+        XCTAssertTrue(CohereSpeechEngine.hasTrailingRepetitionLoop([1] + Array([2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3])))
+        // Three to six tokens need 4 copies.
+        XCTAssertFalse(CohereSpeechEngine.hasTrailingRepetitionLoop([4, 5, 6, 4, 5, 6, 4, 5, 6]))
+        XCTAssertTrue(CohereSpeechEngine.hasTrailingRepetitionLoop([4, 5, 6, 4, 5, 6, 4, 5, 6, 4, 5, 6]))
+        let fiveTokenUnit = [1, 2, 3, 4, 5]
+        XCTAssertTrue(CohereSpeechEngine.hasTrailingRepetitionLoop([9] + Array(Array(repeating: fiveTokenUnit, count: 4).joined())))
+    }
+
+    func testCohereRepetitionTrimKeepsOneCopyOfTheLoop() throws {
+        guard #available(macOS 15, *) else { throw XCTSkip("Express needs macOS 15") }
+        XCTAssertEqual(CohereSpeechEngine.trimmingRepetitionTail([5] + Array(repeating: 7, count: 8)), [5, 7])
+        XCTAssertEqual(
+            CohereSpeechEngine.trimmingRepetitionTail([1] + Array([2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3])),
+            [1, 2, 3]
+        )
+        let fiveTokenUnit = [1, 2, 3, 4, 5]
+        XCTAssertEqual(
+            CohereSpeechEngine.trimmingRepetitionTail([9] + Array(Array(repeating: fiveTokenUnit, count: 4).joined())),
+            [9, 1, 2, 3, 4, 5]
+        )
+        // No loop: nothing is cut.
+        XCTAssertEqual(CohereSpeechEngine.trimmingRepetitionTail([5, 5, 5, 9, 5, 5, 5, 5]), [5, 5, 5, 9, 5, 5, 5, 5])
     }
 }

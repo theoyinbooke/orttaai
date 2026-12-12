@@ -39,7 +39,12 @@ nonisolated enum CoachModels {
     /// the best model that passed the judge check, else the insights model.
     static func current(defaults: UserDefaults = .standard) -> CoachModelSetup {
         let provider = LocalLLMProviderKind(rawValue: defaults.string(forKey: "localLLMProvider") ?? "") ?? .ollama
-        let key = provider == .ollama ? "localLLMEndpoint" : "lmStudioEndpoint"
+        let key: String
+        switch provider {
+        case .ollama: key = "localLLMEndpoint"
+        case .lmStudio: key = "lmStudioEndpoint"
+        case .forge: key = "forgeEndpoint"
+        }
         let endpoint = defaults.string(forKey: key)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let coach = defaults.string(forKey: CoachPreferences.coachModelKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let judge = defaults.string(forKey: CoachPreferences.judgeModelKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

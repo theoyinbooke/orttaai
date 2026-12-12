@@ -15,7 +15,7 @@ final class LocalAIMigrationTests: XCTestCase {
     // MARK: - Provider
 
     func testOnlyLocalProvidersExist() {
-        XCTAssertEqual(LocalLLMProviderKind.allCases, [.ollama, .lmStudio])
+        XCTAssertEqual(LocalLLMProviderKind.allCases, [.ollama, .lmStudio, .forge])
         XCTAssertNil(LocalLLMProviderKind(rawValue: "codex"))
         XCTAssertNil(LocalLLMProviderKind(rawValue: "grok"))
     }
