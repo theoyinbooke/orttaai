@@ -1,6 +1,6 @@
 cask "orttaai" do
-  version "1.25.0"
-  sha256 "95ee5e2fe1cdfa696be759b98fc68c50955f9b66b7f74ee79af5b94cba47cacf"
+  version "1.25.1"
+  sha256 "873108dda9eacb61f349bd4cb48c5ee68fb86b64df87430739b5b4d7b76d3a0a"
 
   url "https://github.com/theoyinbooke/orttaai/releases/download/v#{version}/Orttaai-#{version}.dmg"
   name "Orttaai"
