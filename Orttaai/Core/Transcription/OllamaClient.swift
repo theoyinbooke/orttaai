@@ -187,6 +187,36 @@ actor OllamaClient: LocalLLMServing {
         numContext: Int? = nil,
         keepAlive: String = "5m"
     ) async throws -> String {
+        try await generateWithThinkingBudget(
+            baseURLString: baseURLString,
+            model: model,
+            prompt: prompt,
+            timeoutMs: timeoutMs,
+            think: think,
+            thinkingBudget: nil,
+            format: format,
+            formatJSONSchema: formatJSONSchema,
+            temperature: temperature,
+            numPredict: numPredict,
+            numContext: numContext,
+            keepAlive: keepAlive
+        )
+    }
+
+    func generateWithThinkingBudget(
+        baseURLString: String,
+        model: String,
+        prompt: String,
+        timeoutMs: Int?,
+        think: Bool? = nil,
+        thinkingBudget: Int? = nil,
+        format: String? = nil,
+        formatJSONSchema: String? = nil,
+        temperature: Double = 0,
+        numPredict: Int = 220,
+        numContext: Int? = nil,
+        keepAlive: String = "5m"
+    ) async throws -> String {
         try requireLocalModel(model)
         let normalizedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -212,7 +242,7 @@ actor OllamaClient: LocalLLMServing {
             "num_predict": max(32, min(16_000, numPredict)),
         ]
         if let numContext {
-            options["num_ctx"] = max(2_048, min(262_144, numContext))
+            options["num_ctx"] = max(2_048, min(1_048_576, numContext))
         }
 
         var payload: [String: Any] = [
@@ -224,6 +254,9 @@ actor OllamaClient: LocalLLMServing {
         ]
         if let think {
             payload["think"] = think
+        }
+        if let thinkingBudget, thinkingBudget > 0 {
+            payload["thinking_budget"] = thinkingBudget
         }
         if let formatJSONSchema {
             let trimmedSchema = formatJSONSchema.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -271,6 +304,32 @@ actor OllamaClient: LocalLLMServing {
         numContext: Int? = nil,
         keepAlive: String = "5m"
     ) async throws -> String {
+        try await chatWithThinkingBudget(
+            baseURLString: baseURLString,
+            model: model,
+            messages: messages,
+            timeoutMs: timeoutMs,
+            think: think,
+            thinkingBudget: nil,
+            temperature: temperature,
+            numPredict: numPredict,
+            numContext: numContext,
+            keepAlive: keepAlive
+        )
+    }
+
+    func chatWithThinkingBudget(
+        baseURLString: String,
+        model: String,
+        messages: [OllamaChatMessage],
+        timeoutMs: Int? = nil,
+        think: Bool? = nil,
+        thinkingBudget: Int? = nil,
+        temperature: Double = 0.35,
+        numPredict: Int = 1_800,
+        numContext: Int? = nil,
+        keepAlive: String = "5m"
+    ) async throws -> String {
         try requireLocalModel(model)
         let request = try chatRequest(
             baseURLString: baseURLString,
@@ -278,6 +337,7 @@ actor OllamaClient: LocalLLMServing {
             messages: messages,
             timeoutMs: timeoutMs,
             think: think,
+            thinkingBudget: thinkingBudget,
             temperature: temperature,
             numPredict: numPredict,
             numContext: numContext,
@@ -329,6 +389,36 @@ actor OllamaClient: LocalLLMServing {
         onDelta: @escaping @Sendable (String) -> Void,
         onThinking: @escaping @Sendable (String) -> Void
     ) async throws -> String {
+        try await chatStreamWithThinkingBudget(
+            baseURLString: baseURLString,
+            model: model,
+            messages: messages,
+            timeoutMs: timeoutMs,
+            think: think,
+            thinkingBudget: nil,
+            temperature: temperature,
+            numPredict: numPredict,
+            numContext: numContext,
+            keepAlive: keepAlive,
+            onDelta: onDelta,
+            onThinking: onThinking
+        )
+    }
+
+    func chatStreamWithThinkingBudget(
+        baseURLString: String,
+        model: String,
+        messages: [OllamaChatMessage],
+        timeoutMs: Int?,
+        think: Bool?,
+        thinkingBudget: Int?,
+        temperature: Double,
+        numPredict: Int,
+        numContext: Int?,
+        keepAlive: String,
+        onDelta: @escaping @Sendable (String) -> Void,
+        onThinking: @escaping @Sendable (String) -> Void
+    ) async throws -> String {
         try requireLocalModel(model)
         let request = try chatRequest(
             baseURLString: baseURLString,
@@ -336,6 +426,7 @@ actor OllamaClient: LocalLLMServing {
             messages: messages,
             timeoutMs: timeoutMs,
             think: think,
+            thinkingBudget: thinkingBudget,
             temperature: temperature,
             numPredict: numPredict,
             numContext: numContext,
@@ -386,6 +477,7 @@ actor OllamaClient: LocalLLMServing {
         messages: [OllamaChatMessage],
         timeoutMs: Int?,
         think: Bool?,
+        thinkingBudget: Int? = nil,
         temperature: Double,
         numPredict: Int,
         numContext: Int?,
@@ -424,7 +516,7 @@ actor OllamaClient: LocalLLMServing {
             "num_predict": max(32, min(16_000, numPredict)),
         ]
         if let numContext {
-            options["num_ctx"] = max(2_048, min(262_144, numContext))
+            options["num_ctx"] = max(2_048, min(1_048_576, numContext))
         }
 
         var payload: [String: Any] = [
@@ -441,6 +533,9 @@ actor OllamaClient: LocalLLMServing {
         ]
         if let think {
             payload["think"] = think
+        }
+        if let thinkingBudget, thinkingBudget > 0 {
+            payload["thinking_budget"] = thinkingBudget
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [])
         return request

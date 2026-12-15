@@ -1797,7 +1797,12 @@ struct ModelSettingsView: View {
                                 }
                             }
                         } label: {
-                            Label("Install & Start Forge (\(ForgeServiceManager.releaseSizeLabel))", systemImage: "arrow.down.circle.fill")
+                            Label(
+                                forgeService.hasOlderManagedInstall
+                                    ? "Update & Start Forge (\(ForgeServiceManager.releaseSizeLabel))"
+                                    : "Install & Start Forge (\(ForgeServiceManager.releaseSizeLabel))",
+                                systemImage: "arrow.down.circle.fill"
+                            )
                         }
                         .buttonStyle(OrttaaiButtonStyle(.primary, size: .small))
                         .disabled(isCheckingOllama)

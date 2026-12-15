@@ -39,6 +39,20 @@ nonisolated enum WhatsNewCatalog {
     static let maxDetailLength = 140
 
     static let releases: [WhatsNewRelease] = [
+        WhatsNewRelease(version: "1.25.1", items: [
+            WhatsNewItem(
+                id: "1.25.1-forge-4-2-0",
+                title: "Forge 4.2.0 built in",
+                detail: "One-click Forge upgrades to v4.2.0 with 1M context support, stronger structured output, and automatic updates for managed installs.",
+                art: .symbol("cpu")
+            ),
+            WhatsNewItem(
+                id: "1.25.1-forge-thinking",
+                title: "Reliable Forge thinking answers",
+                detail: "When thinking is on, Forge now caps reasoning tokens automatically so Chat AI and Insights always have room to finish your answer.",
+                art: .symbol("sparkles")
+            ),
+        ]),
         WhatsNewRelease(version: "1.25.0", items: [
             WhatsNewItem(
                 id: "1.25.0-forge",

@@ -213,6 +213,17 @@ actor ForgeClient: LocalLLMServing {
         )
     }
 
+    /// Reserves at least 40% of Forge's `num_predict` cap for the final answer
+    /// when thinking is enabled, so Forge 4.2.0 closes `</think>` cleanly
+    /// instead of exhausting output tokens inside reasoning.
+    nonisolated static func thinkingBudget(for numPredict: Int, think: Bool?) -> Int? {
+        guard think == true else { return nil }
+        let clamped = max(32, min(16_000, numPredict))
+        guard clamped >= 64 else { return nil }
+        let reserve = max(32, (clamped * 2) / 5)
+        return max(32, clamped - reserve)
+    }
+
     func generate(
         baseURLString: String,
         model: String,
@@ -226,12 +237,13 @@ actor ForgeClient: LocalLLMServing {
         numContext: Int?,
         keepAlive: String
     ) async throws -> String {
-        try await ollama.generate(
+        try await ollama.generateWithThinkingBudget(
             baseURLString: normalizedBaseURLString(baseURLString),
             model: model,
             prompt: prompt,
             timeoutMs: timeoutMs,
             think: think,
+            thinkingBudget: Self.thinkingBudget(for: numPredict, think: think),
             format: format,
             formatJSONSchema: formatJSONSchema,
             temperature: temperature,
@@ -252,12 +264,13 @@ actor ForgeClient: LocalLLMServing {
         numContext: Int?,
         keepAlive: String
     ) async throws -> String {
-        try await ollama.chat(
+        try await ollama.chatWithThinkingBudget(
             baseURLString: normalizedBaseURLString(baseURLString),
             model: model,
             messages: messages,
             timeoutMs: timeoutMs,
             think: think,
+            thinkingBudget: Self.thinkingBudget(for: numPredict, think: think),
             temperature: temperature,
             numPredict: numPredict,
             numContext: numContext,
@@ -278,12 +291,13 @@ actor ForgeClient: LocalLLMServing {
         onDelta: @escaping @Sendable (String) -> Void,
         onThinking: @escaping @Sendable (String) -> Void
     ) async throws -> String {
-        try await ollama.chatStream(
+        try await ollama.chatStreamWithThinkingBudget(
             baseURLString: normalizedBaseURLString(baseURLString),
             model: model,
             messages: messages,
             timeoutMs: timeoutMs,
             think: think,
+            thinkingBudget: Self.thinkingBudget(for: numPredict, think: think),
             temperature: temperature,
             numPredict: numPredict,
             numContext: numContext,

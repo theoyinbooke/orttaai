@@ -15,13 +15,13 @@ final class ForgeServiceManager: ObservableObject {
 
     // Forge's source repo is private; signed, notarized builds are published
     // to the public theoyinbooke/forge-releases repo so anyone can download them.
-    static let releaseVersion = "4.1.1"
+    static let releaseVersion = "4.2.0"
     static let releaseURL = URL(
-        string: "https://github.com/theoyinbooke/forge-releases/releases/download/v4.1.1/forge-v4.1.1-macos-arm64.tar.gz"
+        string: "https://github.com/theoyinbooke/forge-releases/releases/download/v4.2.0/forge-v4.2.0-macos-arm64.tar.gz"
     )!
-    static let releaseSHA256 = "1e5fdc8085021f58094d5157e0c6f627ea374e2325e4893bc98752ab74bedc31"
-    static let releaseByteCount: Int64 = 1_657_655
-    static let releaseSizeLabel = "1.6 MB"
+    static let releaseSHA256 = "08e6042086b81ef3cdf80eefd6d0d617a0ef3b179d3959faf9ad27b230882941"
+    static let releaseByteCount: Int64 = 2_640_063
+    static let releaseSizeLabel = "2.6 MB"
 
     /// How long a started Forge has to answer `/health`.
     private static let readinessTimeout: Duration = .seconds(20)
@@ -152,6 +152,16 @@ final class ForgeServiceManager: ObservableObject {
         return marker.trimmingCharacters(in: .whitespacesAndNewlines) == Self.releaseVersion
     }
 
+    /// An earlier Orttaai-managed Forge binary is installed and can be upgraded in place.
+    var hasOlderManagedInstall: Bool {
+        let fm = FileManager.default
+        guard fm.isExecutableFile(atPath: managedBinaryURL.path),
+              let marker = try? String(contentsOf: versionMarkerURL, encoding: .utf8) else {
+            return false
+        }
+        return marker.trimmingCharacters(in: .whitespacesAndNewlines) != Self.releaseVersion
+    }
+
     func dismissError() {
         if case .failed = state {
             state = isManagedProcessRunning ? .running : .idle
@@ -168,11 +178,15 @@ final class ForgeServiceManager: ObservableObject {
     func prepareAtLaunch(forgeIsProvider: Bool, endpoint rawEndpoint: String) async {
         await stopOrphanedServer()
         let endpoint = ForgeClient.normalizedEndpoint(rawEndpoint)
-        guard forgeIsProvider, unsupportedReason == nil, isInstalled,
+        guard forgeIsProvider, unsupportedReason == nil,
               Self.loopbackHostAndPort(from: endpoint) != nil else {
             return
         }
-        await start(endpoint: endpoint)
+        if isInstalled {
+            await start(endpoint: endpoint)
+        } else if hasOlderManagedInstall {
+            await installAndStart(endpoint: endpoint)
+        }
     }
 
     // MARK: - Install, start, stop

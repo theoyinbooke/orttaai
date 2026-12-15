@@ -115,12 +115,22 @@ final class ForgeClientTests: XCTestCase {
     }
 
     func testForgeReleaseIsPinnedToThePublicBinariesRepo() {
+        XCTAssertEqual(ForgeServiceManager.releaseVersion, "4.2.0")
         XCTAssertEqual(ForgeServiceManager.releaseURL.host, "github.com")
         XCTAssertTrue(
             ForgeServiceManager.releaseURL.path.hasPrefix("/theoyinbooke/forge-releases/releases/download/v\(ForgeServiceManager.releaseVersion)/"),
             ForgeServiceManager.releaseURL.absoluteString
         )
         XCTAssertEqual(ForgeServiceManager.releaseSHA256.count, 64)
+    }
+
+    func testForgeThinkingBudgetReservesAnswerHeadroom() {
+        XCTAssertNil(ForgeClient.thinkingBudget(for: 1_800, think: nil))
+        XCTAssertNil(ForgeClient.thinkingBudget(for: 1_800, think: false))
+        XCTAssertNil(ForgeClient.thinkingBudget(for: 48, think: true))
+        XCTAssertEqual(ForgeClient.thinkingBudget(for: 1_800, think: true), 1_080)
+        XCTAssertEqual(ForgeClient.thinkingBudget(for: 220, think: true), 132)
+        XCTAssertEqual(ForgeClient.thinkingBudget(for: 20_000, think: true), 9_600)
     }
 
     func testMigrationPicksForgeWhenOnlyForgeAnswers() {
