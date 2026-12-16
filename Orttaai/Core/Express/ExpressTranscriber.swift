@@ -171,10 +171,18 @@ actor ExpressTranscriber: ExpressBackend {
             wordBoost = nil
             return 0
         }
-        if let wordBoost, wordBoost.terms == terms {
+        // Usage-count tie flips reorder terms for Polish hints; Word Boost is
+        // order-independent, so canonicalize before checking for changes.
+        let canonicalTerms = terms.map {
+            WordBoostTerm(
+                text: $0.text,
+                aliases: $0.aliases.sorted { ($0.lowercased(), $0) < ($1.lowercased(), $1) }
+            )
+        }.sorted { ($0.text.lowercased(), $0.text) < ($1.text.lowercased(), $1.text) }
+        if let wordBoost, wordBoost.terms == canonicalTerms {
             return wordBoost.vocabulary.terms.count
         }
-        let vocabularyTerms = terms.compactMap { term -> CustomVocabularyTerm? in
+        let vocabularyTerms = canonicalTerms.compactMap { term -> CustomVocabularyTerm? in
             let tokenIDs = model.tokenizer.encode(term.text)
             guard !tokenIDs.isEmpty else { return nil }
             return CustomVocabularyTerm(
@@ -196,7 +204,7 @@ actor ExpressTranscriber: ExpressBackend {
                 ctcModelDirectory: model.directory
             )
             wordBoost = WordBoostSession(
-                terms: terms,
+                terms: canonicalTerms,
                 vocabulary: vocabulary,
                 rescorer: rescorer,
                 sizeConfig: ContextBiasingConstants.rescorerConfig(forVocabSize: vocabularyTerms.count)

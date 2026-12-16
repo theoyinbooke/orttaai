@@ -39,6 +39,26 @@ nonisolated enum WhatsNewCatalog {
     static let maxDetailLength = 140
 
     static let releases: [WhatsNewRelease] = [
+        WhatsNewRelease(version: "1.26.0", items: [
+            WhatsNewItem(
+                id: "1.26.0-faster-polish",
+                title: "Faster, sharper Polish Pro v3",
+                detail: "Built-in Polish Pro v3 runs 35% faster, ranks hints by usage, preserves casing, and catches dropped clauses or garbled words.",
+                art: .symbol("sparkles")
+            ),
+            WhatsNewItem(
+                id: "1.26.0-phonon-13m",
+                title: "Phonon 13.3M Coach voices",
+                detail: "Coach voices now run Phonon 13.3M on Apple Neural Engine: 2x faster, clearer numbers, and 34 MB instead of 700 MB.",
+                art: .symbol("waveform")
+            ),
+            WhatsNewItem(
+                id: "1.26.0-steady-link",
+                title: "Wi-Fi Link stays connected",
+                detail: "Orttaai Link keeps port 47821 across restarts and refreshes discovery after sleep so Windows and Linux PCs stay synced.",
+                art: .symbol("wifi")
+            ),
+        ]),
         WhatsNewRelease(version: "1.25.1", items: [
             WhatsNewItem(
                 id: "1.25.1-forge-4-2-0",

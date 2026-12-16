@@ -69,33 +69,25 @@ public nonisolated enum PolishPrompt {
         stylingRawValue == "semi-casual" ? "semi-formal" : stylingRawValue
     }
 
-    /// Selects a deterministic, bounded subset of personal words for `[Words: ...]`.
-    /// Stably sorted so the KV-cached prefix stays valid across consecutive dictations.
+    /// Spend both budgets in caller priority order. Only sort the winners:
+    /// a usage change within that set must not invalidate the KV prefix.
     public static func boundedHints(from words: [String]) -> [String] {
-        guard !words.isEmpty else { return [] }
         var seen: Set<String> = []
-        var unique: [String] = []
+        var picked: [(key: String, text: String)] = []
+        var remaining = maxWordHintCharacters
         for raw in words {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty,
-                  !trimmed.contains("["),
-                  !trimmed.contains("]"),
-                  !trimmed.contains("\n") else { continue }
-            let key = trimmed.lowercased()
-            if seen.insert(key).inserted {
-                unique.append(trimmed)
-            }
+            let term = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !term.isEmpty, !term.contains("["), !term.contains("]"),
+                  !term.contains(where: \.isNewline) else { continue }
+            let key = term.lowercased()
+            guard seen.insert(key).inserted else { continue }
+            let cost = term.count + (picked.isEmpty ? 0 : 2)
+            guard cost <= remaining else { continue }
+            picked.append((key, term))
+            remaining -= cost
+            if picked.count == maxWordHints { break }
         }
-        unique.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-        var picked: [String] = []
-        var chars = 0
-        for term in unique {
-            let added = term.count + (picked.isEmpty ? 0 : 2)
-            guard picked.count < maxWordHints, chars + added <= maxWordHintCharacters else { break }
-            picked.append(term)
-            chars += added
-        }
-        return picked
+        return picked.sorted { ($0.key, $0.text) < ($1.key, $1.text) }.map(\.text)
     }
 
     /// Control line for Polish mode (placed directly above the transcript).

@@ -1,4 +1,5 @@
 // ExpressAudio.swift
-// Re-exports FluidAudio, built with only the traits Orttaai uses (see Package.swift).
+// Re-exports FluidAudio (ASR-only) and PhononTTS (Coach natural voices).
 
 @_exported import FluidAudio
+@_exported import PhononTTS

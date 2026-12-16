@@ -98,7 +98,7 @@ final class WordBoostTests: XCTestCase {
 
     // MARK: - Dictionary to vocabulary
 
-    private func entry(_ source: String, _ target: String, active: Bool = true) -> DictionaryEntry {
+    private func entry(_ source: String, _ target: String, active: Bool = true, usage: Int = 0) -> DictionaryEntry {
         DictionaryEntry(
             id: nil,
             source: source,
@@ -106,7 +106,7 @@ final class WordBoostTests: XCTestCase {
             normalizedSource: source.lowercased(),
             isCaseSensitive: false,
             isActive: active,
-            usageCount: 0,
+            usageCount: usage,
             createdAt: Date(),
             updatedAt: Date()
         )
@@ -124,8 +124,22 @@ final class WordBoostTests: XCTestCase {
 
         XCTAssertEqual(terms, [
             WordBoostTerm(text: "Olanrewaju", aliases: ["alan ruaju", "olen ruajoinbook"]),
-            WordBoostTerm(text: "WhisperKit", aliases: ["whisper kit"]),
             WordBoostTerm(text: "Qwen", aliases: []),
+            WordBoostTerm(text: "WhisperKit", aliases: ["whisper kit"]),
         ])
+    }
+
+    func testUsageIsSummedBeforeRankingWithStableTiesAndSpelling() {
+        let entries = [
+            entry("alt", " zephyr ", usage: 3),
+            entry("spoken", "Zephyr", usage: 5),
+            entry("alpha", "Alpha", usage: 7),
+            entry("third", "beta", usage: 7),
+            entry("ignore", "beta", active: false, usage: 100),
+        ]
+        let terms = RuleBasedTextProcessor.wordBoostTerms(from: entries)
+        XCTAssertEqual(terms.map(\.text), ["Zephyr", "Alpha", "beta"])
+        XCTAssertEqual(terms.first?.aliases, ["alt", "spoken"])
+        XCTAssertEqual(RuleBasedTextProcessor.wordBoostTerms(from: entries.reversed()).map(\.text), terms.map(\.text))
     }
 }

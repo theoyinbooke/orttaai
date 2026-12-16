@@ -26,11 +26,13 @@ final class LocalOnlyAIGuardTests: XCTestCase {
 
     /// The only files that may start a process: opening System Settings,
     /// asking the Tailscale app for this Mac's Tailscale name (`tailscale status`),
-    /// and launching/extracting the signed local Forge inference binary on Apple Silicon.
+    /// launching/extracting the signed local Forge inference binary on Apple Silicon,
+    /// and unpacking the SHA-256-verified local Phonon 13.3M Core ML voice bundle.
     private let processAllowList = [
         "UI/Setup/PermissionStepView.swift",
         "Core/Link/LinkSystem.swift",
         "Core/Transcription/ForgeServiceManager.swift",
+        "Core/Coach/CoachNaturalVoice.swift",
     ]
 
     func testOnlyLocalProvidersExist() {

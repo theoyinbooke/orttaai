@@ -125,7 +125,7 @@ public actor LinkServer {
         let app = Application(
             router: makeRouter(),
             server: try .tls(.http1(), tlsConfiguration: identity.tlsConfiguration()),
-            configuration: .init(address: .hostname("::", port: port), serverName: "OrttaaiLink/\(LinkProtocol.version)", reuseAddress: false),
+            configuration: .init(address: .hostname("::", port: port), serverName: "OrttaaiLink/\(LinkProtocol.version)", reuseAddress: true),
             onServerRunning: { _ in continuation.yield(nil) },
             logger: logger
         )
@@ -172,7 +172,13 @@ public actor LinkServer {
         }
         let response = try await handler(request, device)
         if response.status.code < 400 {
-            await devices.note(activity, by: device.id, viaTailnet: Self.isTailnetHost(request.head.authority))
+            let appVersion = Self.clientAppVersion(from: request.headers[.userAgent])
+            await devices.note(
+                activity,
+                by: device.id,
+                viaTailnet: Self.isTailnetHost(request.head.authority),
+                appVersion: appVersion
+            )
         }
         return response
     }
@@ -286,6 +292,16 @@ public actor LinkServer {
     }
 
     // MARK: Helpers
+
+    /// Extracts the client's app version from a `User-Agent` like `Orttaai/1.25.0`.
+    nonisolated static func clientAppVersion(from userAgent: String?) -> String? {
+        guard let userAgent else { return nil }
+        let token = userAgent.split(whereSeparator: \.isWhitespace).first ?? ""
+        guard let slash = token.firstIndex(of: "/") else { return nil }
+        let version = token[token.index(after: slash)...].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !version.isEmpty, version.count <= 32 else { return nil }
+        return version
+    }
 
     /// A device away from home asks for the Mac's tailnet name (or a
     /// 100.64/10 address); at home a Wi-Fi address or the .local name.

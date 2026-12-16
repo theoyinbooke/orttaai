@@ -65,6 +65,27 @@ final class RuleBasedTextProcessorTests: XCTestCase {
         XCTAssertTrue(output.changes.contains { $0.contains("Dictionary") })
     }
 
+    func testLiteralAndFuzzyRulesRespectExistingCapitalizationAndExplicitBrandCase() async throws {
+        _ = try db.upsertDictionaryEntry(source: "cloud", target: "claude")
+        _ = try db.upsertDictionaryEntry(source: "violet", target: "violet")
+        _ = try db.upsertDictionaryEntry(source: "ios", target: "iOS")
+        _ = try db.upsertDictionaryEntry(source: "macos", target: "macOS")
+        let output = try await processor.process(TextProcessorInput(
+            rawTranscript: "Claude asked Violet about cloud, IOS and Macos.", targetApp: nil, mode: .raw
+        ))
+        XCTAssertEqual(output.text, "Claude asked Violet about claude, iOS and macOS.")
+        XCTAssertEqual(try db.fetchDictionaryEntries().first { $0.source == "cloud" }?.usageCount, 1)
+    }
+
+    func testUsageRankRefreshesAfterRepeatedLiteralHitsWithoutReloadingRules() async throws {
+        _ = try db.upsertDictionaryEntry(source: "alpha", target: "Alpha")
+        _ = try db.upsertDictionaryEntry(source: "zebra", target: "Zebra")
+        XCTAssertEqual(processor.wordBoostTerms().map(\.text), ["Alpha", "Zebra"])
+        _ = try await processor.process(TextProcessorInput(rawTranscript: "zebra and zebra", targetApp: nil, mode: .raw))
+        XCTAssertEqual(processor.wordBoostTerms().map(\.text), ["Zebra", "Alpha"])
+        XCTAssertEqual(try db.fetchDictionaryEntries().first?.usageCount, 2)
+    }
+
     func testSnippetExpansionWithCommandPrefix() async throws {
         _ = try db.upsertSnippetEntry(
             trigger: "my email",
@@ -756,5 +777,15 @@ final class RuleBasedTextProcessorTests: XCTestCase {
 
         XCTAssertEqual(output.text, "um the the plan i think")
         XCTAssertFalse(output.changes.contains { $0.hasPrefix("Disfluency") })
+    }
+
+    func testExplicitLowercaseDictionaryRuleStillAppliesWhileIdentityRulePreservesCapitals() async throws {
+        _ = try db.upsertDictionaryEntry(source: "Kubectl", target: "kubectl")
+        _ = try db.upsertDictionaryEntry(source: "NPM", target: "npm")
+        _ = try db.upsertDictionaryEntry(source: "claude", target: "claude")
+
+        let output = try await process("Run Kubectl and NPM with Claude")
+
+        XCTAssertEqual(output.text, "Run kubectl and npm with Claude")
     }
 }

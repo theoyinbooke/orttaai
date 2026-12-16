@@ -51,7 +51,7 @@ struct AboutView: View {
             detail: "Express Word Boost model by NVIDIA, CC BY 4.0, Core ML conversion by FluidInference",
             systemImage: "text.badge.checkmark"
         ),
-        AboutCredit(name: "FluidAudio", detail: "Runs Fluid Speech Mini and Pro and Coach's voices on this Mac, Apache 2.0", systemImage: "cpu"),
+        AboutCredit(name: "FluidAudio", detail: "Runs Fluid Speech Mini and Pro on this Mac, Apache 2.0", systemImage: "cpu"),
         AboutCredit(
             name: "OrttaKey Polish Pro v3",
             detail: "Text Polish model (Qwen3 0.6B 28L, 32k vocab, Apache 2.0), hosted on Hugging Face",
@@ -64,13 +64,8 @@ struct AboutView: View {
         ),
         AboutCredit(name: "llama.cpp", detail: "Runs built-in Polish models on this Mac, MIT License", systemImage: "cpu"),
         AboutCredit(
-            name: "Pocket TTS",
-            detail: "Ola's natural voice in Coach, by Kyutai, CC BY 4.0, Core ML conversion by FluidInference",
-            systemImage: "waveform.badge.mic"
-        ),
-        AboutCredit(
-            name: "Phonon 31M",
-            detail: "The other scene partners' voices in Coach, by Gradium, Apache 2.0, Core ML conversion by FluidInference",
+            name: "Phonon 13.3M",
+            detail: "Coach's natural voices on Apple Neural Engine, by Gradium (CC BY-NC 4.0 weights, Apache 2.0 voices, xn-ptts runtime)",
             systemImage: "waveform"
         ),
         AboutCredit(name: "GRDB.swift", detail: "SQLite database toolkit", systemImage: "cylinder"),

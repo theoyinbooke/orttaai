@@ -5,6 +5,7 @@
 // runs S1-mini in Orttakey on the iPhone. The Mac has no rule against GPU
 // work from an app in the background, so here the model can run on Metal.
 
+import Accelerate
 import Foundation
 import llama
 import os
@@ -200,7 +201,7 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
     /// `prompt` is already in the model's chat format: special tokens in it are parsed, and the
     /// model's own BOS is added when it wants one. `draftSource`, when provided with greedy
     /// sampling on GPU, enables copy-ahead speculative decoding from the input text (verifying
-    /// up to 6 verbatim lookahead tokens per Metal decode batch with exact greedy acceptance).
+    /// up to 12 verbatim lookahead tokens per Metal decode batch with greedy acceptance).
     /// `onText` receives each new piece of text (whole UTF-8 characters only) and returns false to stop.
     public func generate(
         prompt: String,
@@ -229,6 +230,22 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
         let memory = llama_get_memory(context)
         let sampler = makeSampler(sampling)
         defer { llama_sampler_free(sampler) }
+
+        // Pure greedy sampling has no sampler state or penalties. Reduce
+        // the logits directly instead of constructing a candidate record
+        // for every vocabulary entry at every verified draft position.
+        let greedy = sampling == .greedy
+        let vocabSize = vDSP_Length(llama_vocab_n_tokens(vocab))
+        func sample(_ index: Int32) -> llama_token {
+            if greedy, let logits = llama_get_logits_ith(context, index) {
+                // Like llama.cpp greedy, maxvi selects the first maximum.
+                var best: Float = 0
+                var token: vDSP_Length = 0
+                vDSP_maxvi(logits, 1, &best, &token, vocabSize)
+                if best.isFinite { return llama_token(token) }
+            }
+            return llama_sampler_sample(sampler, context, index)
+        }
 
         let room = max(0, length - tokens.count)
         guard room > 0 else { throw Failure.promptTooLong(tokens: tokens.count, context: length) }
@@ -275,14 +292,14 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
         var firstToken: TimeInterval?
 
         let sourceTokens: [llama_token]
-        if useGPU, sampling == .greedy, let draftSource, !draftSource.isEmpty {
+        if useGPU, greedy, let draftSource, !draftSource.isEmpty {
             sourceTokens = tokenize(draftSource, addSpecial: false)
         } else {
             sourceTokens = []
         }
 
         if !sourceTokens.isEmpty {
-            let maxDraft = 6
+            let maxDraft = 12
             var batch = llama_batch_init(Int32(1 + maxDraft), 0, 1)
             defer { llama_batch_free(batch) }
             var curPos = llama_pos(tokens.count)
@@ -305,7 +322,7 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
                 }
             }
 
-            var nextToken = llama_sampler_sample(sampler, context, -1)
+            var nextToken = sample(-1)
             firstToken = Date().timeIntervalSince(started)
 
             while generated < limit {
@@ -352,7 +369,7 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
                 var verified = 0
                 var finishedEarly = false
                 while verified < draft.count {
-                    let predicted = llama_sampler_sample(sampler, context, Int32(verified))
+                    let predicted = sample(Int32(verified))
                     if predicted == draft[verified] {
                         if llama_vocab_is_eog(vocab, predicted) {
                             hitLimit = false
@@ -381,11 +398,11 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
                 }
                 // All drafted tokens matched; sample the bonus token after the last draft position.
                 curPos += llama_pos(batchCount)
-                nextToken = llama_sampler_sample(sampler, context, Int32(draft.count))
+                nextToken = sample(Int32(draft.count))
             }
         } else {
             while generated < limit {
-                var token = llama_sampler_sample(sampler, context, -1)
+                var token = sample(-1)
                 if firstToken == nil { firstToken = Date().timeIntervalSince(started) }
                 if llama_vocab_is_eog(vocab, token) {
                     hitLimit = false

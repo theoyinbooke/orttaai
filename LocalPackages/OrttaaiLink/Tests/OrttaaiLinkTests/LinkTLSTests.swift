@@ -63,4 +63,39 @@ struct LinkTLSTests {
         let impostor = URLSession(configuration: .ephemeral, delegate: PinningDelegate(fingerprint: String(repeating: "0", count: 64)), delegateQueue: nil)
         await #expect(throws: URLError.self) { _ = try await impostor.data(from: base.appending(path: "link/v1/status")) }
     }
+
+    @Test func restartingAfterActiveClientReclaimsPreferredPortWhileLiveServerStaysExclusive() async throws {
+        let preferred = 48_741
+        let identity = try LinkIdentity.ephemeral()
+        let devices = LinkedDeviceStore(directory: nil)
+        let host = MemoryHost()
+
+        // First server accepts an HTTPS request so the TCP port sees real traffic.
+        let first = LinkServer(macDeviceID: Sample.mac, name: "Mac Studio", appVersion: "1.25.1", identity: identity, devices: devices, host: host)
+        try await first.start(preferredPort: preferred)
+        #expect(await first.port == preferred)
+
+        // A second concurrent server MUST still pick a distinct port (SO_REUSEADDR does not allow dual listeners).
+        let second = LinkServer(macDeviceID: Sample.mac, name: "Mac Studio", appVersion: "1.25.1", identity: identity, devices: devices, host: host)
+        try await second.start(preferredPort: preferred)
+        #expect(await second.port == preferred + 1)
+        await second.stop()
+
+        let base = URL(string: "https://127.0.0.1:\(preferred)")!
+        let pinned = URLSession(configuration: .ephemeral, delegate: PinningDelegate(fingerprint: identity.fingerprint), delegateQueue: nil)
+        let session = await first.desk.open()
+        var pair = URLRequest(url: base.appending(path: "link/v1/pair"))
+        pair.httpMethod = "POST"
+        pair.httpBody = try LinkWire.encode(PairRequest(code: session.code, device: LinkDeviceInfo(deviceID: Sample.linux, kind: .linux, name: "Surface", app: "Orttaai")))
+        let (_, pairResponse) = try await pinned.data(for: pair)
+        #expect((pairResponse as? HTTPURLResponse)?.statusCode == 200)
+        pinned.invalidateAndCancel()
+
+        // Stop the first server (leaving a TIME_WAIT socket on `preferred`) and restart immediately.
+        await first.stop()
+        let restarted = LinkServer(macDeviceID: Sample.mac, name: "Mac Studio", appVersion: "1.25.1", identity: identity, devices: devices, host: host)
+        try await restarted.start(preferredPort: preferred)
+        defer { Task { await restarted.stop() } }
+        #expect(await restarted.port == preferred)
+    }
 }

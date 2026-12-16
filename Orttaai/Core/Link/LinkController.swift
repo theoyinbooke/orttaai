@@ -7,6 +7,7 @@
 // shows. It runs once a device is linked, or while the Link window is open.
 // The contract is docs/orttaai-link-protocol.md.
 
+import AppKit
 import Foundation
 import Network
 import Observation
@@ -53,6 +54,7 @@ final class LinkController {
     @ObservationIgnored private let bonjour = LinkBonjourAdvertiser()
     @ObservationIgnored private let udpDiscovery = LinkUdpDiscoveryResponder()
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
+    @ObservationIgnored private var wakeObserver: NSObjectProtocol?
     @ObservationIgnored private let pathMonitorQueue = DispatchQueue(label: "com.orttaai.link.pathMonitor", qos: .utility)
     @ObservationIgnored private var networkRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var sessionExpiryTask: Task<Void, Never>?
@@ -237,21 +239,34 @@ final class LinkController {
         }
         monitor.start(queue: pathMonitorQueue)
         pathMonitor = monitor
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleNetworkRefresh(force: true)
+            }
+        }
     }
 
     private func stopNetworkMonitor() {
         pathMonitor?.cancel()
         pathMonitor = nil
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
         networkRefreshTask?.cancel()
         networkRefreshTask = nil
     }
 
-    private func scheduleNetworkRefresh() {
+    private func scheduleNetworkRefresh(force: Bool = false) {
         networkRefreshTask?.cancel()
         networkRefreshTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(500))
             guard !Task.isCancelled, let self, self.isRunning else { return }
-            await self.refreshNetwork()
+            await self.refreshNetwork(force: force)
         }
     }
 
@@ -276,17 +291,17 @@ final class LinkController {
         }
     }
 
-    private func refreshNetwork() async {
+    private func refreshNetwork(force: Bool = false) async {
         addresses = LinkMacNames.lanAddresses
         let name = await LinkTailscaleApp.dnsName()
         if name != tailscaleName {
             tailscaleName = name
             await server?.setTailscaleName(name)
         }
-        await advertise()
+        await advertise(force: force)
     }
 
-    private func advertise() async {
+    private func advertise(force: Bool = false) async {
         guard let server, let port = await server.port else {
             lastAdvertisedState = nil
             bonjour.stop()
@@ -296,11 +311,11 @@ final class LinkController {
         let host = LinkMacNames.localHostName ?? ""
         let linking = session != nil
         let nextState = AdvertisedState(port: port, host: host, addresses: addresses, linking: linking)
-        if lastAdvertisedState == nextState {
+        if !force && lastAdvertisedState == nextState {
             return
         }
         let record = await server.bonjourRecord(host: host, addresses: addresses, linking: linking)
-        bonjour.advertise(name: computerName, port: port, record: record)
+        bonjour.advertise(name: computerName, port: port, record: record, force: force)
         let udpHosts = addresses + (host.isEmpty ? [] : [host])
         udpDiscovery.update(
             id: server.macDeviceID,
@@ -308,7 +323,8 @@ final class LinkController {
             fingerprint: server.identity.fingerprint,
             hosts: udpHosts,
             port: port,
-            linking: linking
+            linking: linking,
+            forceRestart: force
         )
         lastAdvertisedState = nextState
     }

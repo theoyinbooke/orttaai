@@ -2271,18 +2271,18 @@ final class DatabaseManager {
         return entry
     }
 
-    func incrementDictionaryUsage(id: Int64) throws {
+    func incrementDictionaryUsage(id: Int64, by count: Int = 1) throws {
         try dbQueue.write { db in
             try db.execute(
                 sql: """
                 UPDATE dictionary_entry
-                SET usageCount = usageCount + 1,
+                SET usageCount = usageCount + ?,
                     updatedAt = ?,
                     modifiedAt = ?,
                     lastSyncedAt = NULL
                 WHERE id = ?
                 """,
-                arguments: [Date(), Date(), id]
+                arguments: [count, Date(), Date(), id]
             )
         }
         requestCloudSyncIfEnabled()

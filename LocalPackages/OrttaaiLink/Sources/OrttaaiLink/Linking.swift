@@ -193,9 +193,16 @@ public actor LinkedDeviceStore {
 
     /// Notes what a device just did. Written at most once a minute unless
     /// something the page shows changed.
-    public func note(_ activity: LinkActivity, by deviceID: String, viaTailnet: Bool, now: Date = .now) {
+    public func note(_ activity: LinkActivity, by deviceID: String, viaTailnet: Bool, appVersion: String? = nil, now: Date = .now) {
         guard let index = devices.firstIndex(where: { $0.id == deviceID }) else { return }
         let routeChanged = devices[index].viaTailnet != viaTailnet
+        let versionChanged: Bool
+        if let appVersion, !appVersion.isEmpty, devices[index].appVersion != appVersion {
+            devices[index].appVersion = appVersion
+            versionChanged = true
+        } else {
+            versionChanged = false
+        }
         devices[index].lastSeen = now
         devices[index].viaTailnet = viaTailnet
         switch activity {
@@ -203,7 +210,7 @@ public actor LinkedDeviceStore {
         case .pull: devices[index].lastPullAt = now
         case .other: break
         }
-        if routeChanged || activity == .push || now.timeIntervalSince(lastSaved) > 60 { changed() }
+        if routeChanged || versionChanged || activity == .push || now.timeIntervalSince(lastSaved) > 60 { changed() }
     }
 
     static func hash(_ token: String) -> String {

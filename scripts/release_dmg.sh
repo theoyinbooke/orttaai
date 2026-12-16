@@ -225,8 +225,9 @@ echo "==> Archiving app ($SCHEME, $CONFIGURATION)"
 xcodebuild archive \
   "${XCODEBUILD_COMMON_ARGS[@]}" \
   -configuration "$CONFIGURATION" \
-  -destination 'generic/platform=macOS' \
+  -destination 'platform=macOS,arch=arm64' \
   -archivePath "$ARCHIVE_PATH" \
+  ARCHS=arm64 \
   DEVELOPMENT_TEAM="$TEAM_ID" \
   CURRENT_PROJECT_VERSION="$VERSION" \
   SKIP_INSTALL=NO \
@@ -253,8 +254,11 @@ if ! /usr/libexec/PlistBuddy -c 'Print :ApplicationProperties' "$ARCHIVE_PATH/In
   /usr/libexec/PlistBuddy -c 'Add :ApplicationProperties dict' "$ARCHIVE_PATH/Info.plist"
   /usr/libexec/PlistBuddy -c "Add :ApplicationProperties:ApplicationPath string Applications/$APP_NAME.app" "$ARCHIVE_PATH/Info.plist"
   /usr/libexec/PlistBuddy -c 'Add :ApplicationProperties:Architectures array' "$ARCHIVE_PATH/Info.plist"
-  /usr/libexec/PlistBuddy -c 'Add :ApplicationProperties:Architectures:0 string x86_64' "$ARCHIVE_PATH/Info.plist"
-  /usr/libexec/PlistBuddy -c 'Add :ApplicationProperties:Architectures:1 string arm64' "$ARCHIVE_PATH/Info.plist"
+  ARCH_IDX=0
+  for ARCH in $(lipo -archs "$ARCHIVED_APP_PATH/Contents/MacOS/$APP_NAME"); do
+    /usr/libexec/PlistBuddy -c "Add :ApplicationProperties:Architectures:${ARCH_IDX} string ${ARCH}" "$ARCHIVE_PATH/Info.plist"
+    ARCH_IDX=$((ARCH_IDX + 1))
+  done
   /usr/libexec/PlistBuddy -c "Add :ApplicationProperties:CFBundleIdentifier string $BUNDLE_ID" "$ARCHIVE_PATH/Info.plist"
   /usr/libexec/PlistBuddy -c "Add :ApplicationProperties:CFBundleShortVersionString string $SHORT_VERSION" "$ARCHIVE_PATH/Info.plist"
   /usr/libexec/PlistBuddy -c "Add :ApplicationProperties:CFBundleVersion string $BUNDLE_VERSION" "$ARCHIVE_PATH/Info.plist"

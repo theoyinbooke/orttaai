@@ -184,11 +184,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// S1-mini has to leave the GPU before the process exits, or llama.cpp
-    /// aborts during exit and macOS reports a crash. A polish still running
-    /// gets up to two seconds to finish.
+    /// aborts during exit and macOS reports a crash. Orttaai Link also closes
+    /// its listener, Bonjour registration, and UDP discovery socket cleanly so
+    /// a relaunch reclaims the default port right away.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let polish = S1MiniPolishController.shared
-        guard polish.holdsModel else { return .terminateNow }
+        let link = LinkController.shared
+        let needsPolishUnload = polish.holdsModel
+        let needsLinkStop = link.isRunning
+        guard needsPolishUnload || needsLinkStop else { return .terminateNow }
         var replied = false
         let reply = {
             guard !replied else { return }
@@ -196,12 +200,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             sender.reply(toApplicationShouldTerminate: true)
         }
         Task {
-            await polish.unloadBeforeQuit()
+            if needsLinkStop {
+                await link.stop()
+            }
+            if needsPolishUnload {
+                await polish.unloadBeforeQuit()
+            }
             reply()
         }
         Task {
             try? await Task.sleep(for: .seconds(2))
-            if !replied { Logger.ai.error("S1-mini still busy at quit; quitting anyway") }
+            if !replied { Logger.ai.error("Shutdown cleanup still busy at quit; quitting anyway") }
             reply()
         }
         return .terminateLater
@@ -353,7 +362,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 baseProcessor: s1MiniProcessor,
                 settings: settings
             )
-            // Load and warm S1-mini now, so the first dictation isn't the one that waits.
+            // Use the same ranked vocabulary for the first warm-up and dictation.
+            S1MiniPolishController.shared.vocabulary = baseTextProcessor
             S1MiniPolishController.shared.sync(with: settings)
             databaseManager = db
             startMilestones(database: db, settings: settings)

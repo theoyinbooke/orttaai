@@ -200,4 +200,37 @@ struct S1MiniPolisherTests {
     static let localModel = "/Volumes/MyExtSSD/Huggingface/models/superwhisper/s1-mini-GGUF/s1-mini-q4_k_m.gguf"
     /// Local v3 Pro GGUF export on SSD for live GPU verification.
     static let localV3ProModel = "/Volumes/MyExtSSD/AI/Training/orttakey-s1-plus/v3_local_export/gguf/orttakey-polish-v3-pro-0.6b-28l-q4_k_m.gguf"
+
+    @Test("Hint priority controls membership while rendering stays stable for both tasks")
+    func selectsBeforeSorting() {
+        let low = (1...18).map { "alpha\($0)" }
+        let ranked = ["Zulu", "zULU", "Yarrow"] + low
+        let chosen = PolishPrompt.boundedHints(from: ranked)
+        #expect(chosen.count == 16)
+        #expect(chosen.contains("Zulu") && chosen.contains("Yarrow"))
+        #expect(!chosen.contains("alpha15"))
+        let reordered = ["Yarrow", "Zulu"] + low
+        #expect(PolishPrompt.polishControlLine(for: .v3, wordHints: ranked) == PolishPrompt.polishControlLine(for: .v3, wordHints: reordered))
+        #expect(PolishPrompt.v3EditControlLine(wordHints: ranked) == PolishPrompt.v3EditControlLine(wordHints: reordered))
+        #expect(PolishPrompt.v3EditControlLine(wordHints: ranked).hasSuffix("Yarrow, Zulu]"))
+    }
+
+    @Test("Hint budget includes separators and skips a term too long for the remaining room")
+    func skipsOversizeHints() {
+        let long = String(repeating: "z", count: 215)
+        let chosen = PolishPrompt.boundedHints(from: [long + long, " \(long) ", "large", "bad\rword", "abc", "a"])
+        #expect(chosen == ["abc", long])
+        #expect(chosen.joined(separator: ", ").count == PolishPrompt.maxWordHintCharacters)
+    }
+
+    @Test("An English vocabulary failure only falls back for the affected paragraph")
+    func validatorPerParagraph() {
+        let outcome = ParagraphPolish.polish(
+            "keep the line circling\n\nfinish this part now", isKnownWord: { _ in false }, deadline: later
+        ) { paragraph, _ in
+            paragraph.hasPrefix("keep") ? "Keep the line cirlining." : "Finish this part now."
+        }
+        #expect(outcome.text == "keep the line circling\n\nFinish this part now.")
+        #expect(outcome.polished == 1)
+    }
 }

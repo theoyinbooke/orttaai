@@ -85,6 +85,21 @@ final class FuzzyDictionaryMatcherTests: XCTestCase {
         XCTAssertEqual(corrected("asked chatgpt about it", targets: ["ChatGpt"]), "asked ChatGpt about it")
     }
 
+    func testLowercaseTargetDoesNotFlattenACapitalizedName() {
+        let text = "Claude spoke with Nadine and CLAUDE."
+        XCTAssertEqual(corrected(text, targets: ["claude", "nadine"]), text)
+        XCTAssertEqual(corrected("orttaai and Github", targets: ["Orttaai", "GitHub"]), "Orttaai and GitHub")
+    }
+
+    func testPolishLexiconAdmitsInflectionsOfSpokenTechnicalTermsOnly() {
+        let known = EnglishLexicon.polishValidator(for: "measure a terabyte of storage while circling")
+        XCTAssertTrue(known("terabytes"))
+        XCTAssertTrue(known("running"))
+        XCTAssertTrue(known("can't"))
+        XCTAssertFalse(known("cirlining"))
+        XCTAssertFalse(known("zzqplurals"))
+    }
+
     func testMixedCaseSpellingOfTheTargetIsNotFlattened() {
         XCTAssertEqual(corrected("look at ChatGPT, you know", targets: ["ChatGpt"]), "look at ChatGPT, you know")
         XCTAssertEqual(corrected("open Websocket now", targets: ["WebSocket"]), "open WebSocket now")
@@ -274,5 +289,18 @@ final class FuzzyDictionaryMatcherTests: XCTestCase {
         XCTAssertEqual(corrected("what is the tail wind speed", targets: ["Tailwind"]), "what is the Tailwind speed")
         XCTAssertEqual(corrected("I asked open AI about it", targets: ["OpenAI"]), "I asked OpenAI about it")
         XCTAssertEqual(corrected("go to the back end now", targets: ["Backend"]), "go to the Backend now")
+    }
+
+    func testPolishValidatorAcceptsValidEnglishFormsAndRejectsGarbledWords() {
+        let validator = EnglishLexicon.polishValidator(for: "a terabytes of data at the cafe circling quickly")
+        for valid in [
+            "held", "women", "feet", "knives", "colour", "favourite", "organise",
+            "coworker", "café", "résumé", "terabyte"
+        ] {
+            XCTAssertTrue(validator(valid), "expected valid English word to pass: \(valid)")
+        }
+        for invalid in ["cirlining", "exponentally"] {
+            XCTAssertFalse(validator(invalid), "expected garbled non-word to fail: \(invalid)")
+        }
     }
 }

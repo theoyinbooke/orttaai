@@ -220,7 +220,7 @@ struct CoachSetupCard: View {
 
 // MARK: - The list
 
-/// The recommended models and Ola's voice, each with where it stands. Compact
+/// The recommended models and Coach's natural voices, each with where it stands. Compact
 /// in the card; roomy, with its own button, in the welcome.
 struct CoachModelSetupList: View {
     var compact = false

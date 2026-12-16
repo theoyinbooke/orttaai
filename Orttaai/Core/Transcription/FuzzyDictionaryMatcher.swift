@@ -44,7 +44,7 @@ nonisolated enum EnglishLexicon {
     private static let contractionSuffixes = ["n't", "'s", "'m", "'re", "'ve", "'ll", "'d"]
 
     private static let suffixRules: [(suffix: String, restorations: [String])] = [
-        ("ies", ["y"]), ("es", [""]), ("s", [""]), ("ed", ["", "e"]), ("d", [""]),
+        ("ies", ["y"]), ("ves", ["f", "fe"]), ("es", [""]), ("s", [""]), ("ed", ["", "e"]), ("d", [""]),
         ("ing", ["", "e"]), ("ly", [""]), ("er", ["", "e"]), ("ers", ["", "e"]),
         ("est", ["", "e"]), ("ness", [""])
     ]
@@ -72,6 +72,84 @@ nonisolated enum EnglishLexicon {
         if word.count < 3 { return shortWords.contains(word) }
         if words.contains(word) || supplementalWords.contains(word) { return true }
         return stems(of: word).contains(where: words.contains)
+    }
+
+    /// Closed-class English irregular verb/plural forms missing from base-lemma Webster's.
+    private static let irregularEnglishForms: Set<String> = [
+        "held", "women", "feet", "mice", "geese", "oxen", "dice",
+        "flew", "blew", "grew", "knew", "threw", "drew", "felt", "dealt", "meant",
+        "slept", "kept", "swept", "wept", "crept", "leapt", "built", "sent", "spent",
+        "lent", "bent", "burnt", "learnt", "dreamt", "lit", "bit", "hid", "slid",
+        "rode", "rose", "froze", "broke", "stole", "woke", "wore", "tore", "swore",
+        "bore", "shook", "took", "stood", "understood", "forgave", "came", "became",
+        "ran", "began", "drank", "rang", "sang", "sank", "sprang", "swam", "shrunk",
+        "sung", "sunk", "drunk", "begun", "rung", "swum", "spun", "won", "hung",
+        "dug", "stuck", "struck", "swung", "clung", "flung", "slung", "stung", "wrung",
+        "fed", "led", "bred", "fled", "shed", "sped", "wed", "bled", "met", "sat",
+        "spat", "got", "gotten", "forgotten", "forgot", "lost", "shot", "sold", "told",
+        "paid", "laid", "said", "made", "heard", "found", "bound", "wound", "ground",
+        "sought", "fought", "wrought", "forsook", "bitten", "hidden", "ridden", "risen",
+        "frozen", "broken", "stolen", "woken", "worn", "torn", "sworn", "shaken",
+        "fallen", "eaten", "beaten", "forgiven", "mistaken", "overcome", "undone",
+    ]
+
+    /// Standard productive English prefixes for compound words missing from Webster's.
+    private static let productivePrefixes: [String] = [
+        "inter", "super", "trans", "micro", "macro", "multi", "under", "cyber",
+        "over", "auto", "anti", "meta", "mini", "tele", "semi", "post", "self",
+        "pre", "non", "sub", "out", "mis", "dis", "co", "re", "un", "de", "bi", "tri",
+    ]
+
+    /// A technical term may be missing from the bundled list. Regular inflections
+    /// in either direction, diacritics, British/American variants, irregular forms
+    /// and standard prefixed forms are still grounded English.
+    static func polishValidator(for input: String) -> @Sendable (String) -> Bool {
+        let spoken = Set(
+            input.folding(options: .diacriticInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+                .lowercased()
+                .split { !$0.isLetter }
+                .map(String.init)
+        )
+        let spokenStems = Set(spoken.flatMap { stems(of: $0) })
+        return { raw in
+            let word = raw.folding(options: .diacriticInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+                .lowercased()
+            if isRealWord(word) || irregularEnglishForms.contains(word) { return true }
+            if spoken.contains(word) || spokenStems.contains(word) { return true }
+            if stems(of: word).contains(where: { spoken.contains($0) || spokenStems.contains($0) }) {
+                return true
+            }
+            if isBritishVariantOfRealWord(word) { return true }
+            if isPrefixedRealWord(word) { return true }
+            return false
+        }
+    }
+
+    private static func isBritishVariantOfRealWord(_ word: String) -> Bool {
+        let replacements: [(String, String)] = [
+            ("isation", "ization"), ("isations", "izations"),
+            ("ising", "izing"), ("ised", "ized"), ("ises", "izes"), ("ise", "ize"), ("iser", "izer"),
+            ("ourite", "orite"), ("ourites", "orites"),
+            ("ouring", "oring"), ("oured", "ored"), ("ours", "ors"), ("our", "or"),
+            ("lling", "ling"), ("lled", "led"), ("ller", "ler"),
+            ("tre", "ter"), ("tres", "ters"),
+        ]
+        for (uk, us) in replacements where word.contains(uk) {
+            let candidate = word.replacingOccurrences(of: uk, with: us)
+            if candidate != word, isRealWord(candidate) { return true }
+        }
+        return false
+    }
+
+    private static func isPrefixedRealWord(_ word: String) -> Bool {
+        guard word.count >= 5, !word.contains("'") else { return false }
+        for prefix in productivePrefixes where word.hasPrefix(prefix) {
+            let rest = String(word.dropFirst(prefix.count))
+            if rest.count >= 3, isRealWord(rest) || irregularEnglishForms.contains(rest) {
+                return true
+            }
+        }
+        return false
     }
 
     private static func isContraction(_ word: String) -> Bool {
@@ -293,11 +371,12 @@ struct FuzzyDictionaryMatcher {
     /// True when the window differs from the target only by capitalization
     /// and is mixed case, like "ChatGPT" against a dictionary's "ChatGpt":
     /// that is the recognizer's own deliberate spelling, so it is left alone.
-    /// Plain lowercase or first-letter-capitalized words are still recased
-    /// (websocket -> WebSocket).
+    /// A lowercase target has no casing to impose on an already capitalized
+    /// word. A target with its own capitals still recases Websocket → WebSocket.
     private static func hasOwnCasing(_ window: String, of target: Target) -> Bool {
         guard window.lowercased() == target.text.lowercased() else { return false }
-        return window.dropFirst() != window.dropFirst().lowercased()
+        return window.dropFirst().contains(where: \.isUppercase)
+            || (window.first?.isUppercase == true && target.text == target.text.lowercased())
     }
 
     /// A near-miss must look like the same word heard by ear, and never like

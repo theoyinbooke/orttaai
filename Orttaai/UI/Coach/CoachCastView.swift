@@ -516,7 +516,7 @@ struct CoachModelsView: View {
         HStack(spacing: 12) {
             SettingsLabel(
                 title: "Natural voices",
-                info: "Every scene partner speaks in a natural voice of its own, made on this Mac: Ola's by Pocket TTS from Kyutai, the others' by Phonon from Gradium. The voice models download once (\(naturalVoice.downloadSize)) into your model folder; until then partners use the Mac's own voice."
+                info: "Every scene partner speaks in a natural voice of its own on your Mac's Neural Engine, powered by Gradium's Phonon 13.3M. The voice pack downloads once (\(naturalVoice.downloadSize)) into your model folder; until then partners use the Mac's own voice."
             )
             Spacer()
             switch naturalVoice.state {

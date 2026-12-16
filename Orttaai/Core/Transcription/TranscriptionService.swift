@@ -429,15 +429,21 @@ actor TranscriptionService: Transcribing {
         let listening = soundAnchorsEnabled
         SoundAnchorStore.shared.setSoundIsListening(listening)
         let revision = SoundAnchorStore.shared.currentRevision
+        let canonicalTerms = terms.map {
+            WordBoostTerm(
+                text: $0.text,
+                aliases: $0.aliases.sorted { ($0.lowercased(), $0) < ($1.lowercased(), $1) }
+            )
+        }.sorted { ($0.text.lowercased(), $0.text) < ($1.text.lowercased(), $1.text) }
         if let applied = appliedSoundAnchorKey,
            applied.listening == listening,
            applied.revision == revision,
-           applied.terms == terms {
+           applied.terms == canonicalTerms {
             return
         }
-        appliedSoundAnchorKey = (terms, listening, revision)
+        appliedSoundAnchorKey = (canonicalTerms, listening, revision)
         await backend.setSoundAnchors(
-            listening ? await SoundAnchorStore.shared.bookForDictation(terms: terms) : SoundAnchorBook()
+            listening ? await SoundAnchorStore.shared.bookForDictation(terms: canonicalTerms) : SoundAnchorBook()
         )
     }
 

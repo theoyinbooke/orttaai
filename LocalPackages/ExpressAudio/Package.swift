@@ -3,15 +3,12 @@ import PackageDescription
 
 // The app depends on FluidAudio through this package because Xcode project
 // package references cannot choose package traits. Express runs speech
-// recognition and Coach's natural voices run Pocket TTS, so only the TTS trait
-// is on. Measured on stripped Release builds of the app: all default traits
-// would add about 23 MB, NemoTextProcessing (inverse text normalization) alone
-// about 9.9 MB, and speech recognition only adds 3.7 MB. Turn
-// NemoTextProcessing back on only if tracker task P3.2 adopts FluidAudio's
-// number normalizer over hand-written rules.
+// recognition only (all FluidAudio traits off, avoiding Pocket TTS / ESpeakNG
+// and NemoTextProcessing bloat), while Coach's natural voices run Gradium's
+// Phonon 13.3M on Apple Neural Engine through xn-ptts 0.9.0.
 let package = Package(
     name: "ExpressAudio",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v15)],
     products: [
         .library(name: "ExpressAudio", targets: ["ExpressAudio"]),
     ],
@@ -20,13 +17,21 @@ let package = Package(
         .package(
             url: "https://github.com/FluidInference/FluidAudio.git",
             revision: "c79c4106b954f81205113c3343e5a7e59a1089b5",
-            traits: ["TTS"]
+            traits: []
+        ),
+        // Gradium Phonon 13.3M Core ML ANE streaming TTS runtime (MIT / Apache-2.0).
+        .package(
+            url: "https://github.com/gradium-ai/xn-ptts.git",
+            exact: "0.9.0"
         ),
     ],
     targets: [
         .target(
             name: "ExpressAudio",
-            dependencies: [.product(name: "FluidAudio", package: "FluidAudio")]
+            dependencies: [
+                .product(name: "FluidAudio", package: "FluidAudio"),
+                .product(name: "ptts", package: "xn-ptts"),
+            ]
         ),
     ]
 )

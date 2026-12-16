@@ -112,6 +112,9 @@ final class S1MiniPolishController {
         statuses[statusModel] ?? .checking
     }
 
+    // Shared by startup, Settings changes and recording-time warm-ups.
+    // Read the current snapshot only when a warm-up actually runs.
+    @ObservationIgnored weak var vocabulary: (any WordBoostVocabularyProviding & AnyObject)?
     private let locator: ModelDirectoryLocator
     private var loadedModel: BuiltInPolishModel?
     private var polisher: S1MiniPolisher?
@@ -119,8 +122,10 @@ final class S1MiniPolishController {
     /// folder, which may need a security scope.
     private var access: ModelStorageAccess?
     private var loading: (model: BuiltInPolishModel, task: Task<S1MiniPolisher?, Never>)?
-    /// The warm-up run for the loaded model, so it runs once per load.
+    /// The warm-up run for the loaded model, so it runs once per load (or when hints change).
     private var warming: (model: BuiltInPolishModel, task: Task<Void, Never>)?
+    /// The bounded `[Words:]` hints last warmed into the KV prefix cache.
+    private var warmedHints: [String]?
     /// Active cancellable download tasks per model so UI navigation never
     /// orphans a download and users can cancel/resume cleanly.
     private var installTasks: [BuiltInPolishModel: Task<Void, Never>] = [:]
@@ -245,12 +250,17 @@ final class S1MiniPolishController {
             unload()
         }
         statusModel = target
-        if let warming, warming.model == target { return }
+        let targetHints = target == .polishProV3
+            ? PolishPrompt.boundedHints(from: vocabulary?.wordBoostTerms().map(\.text) ?? [])
+            : []
+        if let warming, warming.model == target, warmedHints == targetHints { return }
         switch statuses[target] {
         case .notInstalled, .downloading, .failed: return
         default: break
         }
-        let task = Task { await self.runWarmUp(for: target) }
+        warming?.task.cancel()
+        warmedHints = targetHints
+        let task = Task { await self.runWarmUp(for: target, hints: targetHints) }
         warming = (target, task)
     }
 
@@ -303,14 +313,19 @@ final class S1MiniPolishController {
         }
     }
 
-    private func runWarmUp(for model: BuiltInPolishModel) async {
+    private func runWarmUp(for model: BuiltInPolishModel, hints explicitHints: [String]? = nil) async {
         guard let polisher = await readyPolisher(for: model) else {
-            if warming?.model == model { warming = nil }
+            if warming?.model == model {
+                warming = nil
+                warmedHints = nil
+            }
             return
         }
         let started = ContinuousClock.now
         let sample = "so um this is a quick warm up sentence, uh, to get polish ready"
-        _ = try? await polisher.polish(sample, deadline: started.advanced(by: .seconds(5)))
+        let hints = explicitHints ?? (model == .polishProV3 ? PolishPrompt.boundedHints(from: vocabulary?.wordBoostTerms().map(\.text) ?? []) : [])
+        warmedHints = hints
+        _ = try? await polisher.polish(sample, wordHints: hints, deadline: started.advanced(by: .seconds(5)))
         let elapsed = started.duration(to: .now)
         Logger.ai.info("\(model.displayName, privacy: .public) warmed in \(Int(elapsed.components.seconds * 1_000 + elapsed.components.attoseconds / 1_000_000_000_000_000), privacy: .public) ms")
     }
@@ -320,6 +335,7 @@ final class S1MiniPolishController {
         generation += 1
         warming?.task.cancel()
         warming = nil
+        warmedHints = nil
         guard polisher != nil else { return }
         let previous = loadedModel
         polisher = nil
@@ -417,11 +433,13 @@ final class S1MiniPolishProcessor: TextProcessor {
         // Polish Pro v3, personal dictionary terms are also passed via `[Words:]`.
         let dictionaryTerms = wordBoostTerms().map(\.text)
         let hints = model == .polishProV3 ? dictionaryTerms : []
+        let checkEnglish = settings.effectiveDictationLanguage == "en" && EnglishLexicon.isAvailable
         do {
             let outcome = try await polisher.polish(
                 text,
                 protecting: dictionaryTerms,
                 wordHints: hints,
+                isKnownWord: checkEnglish ? EnglishLexicon.polishValidator(for: text) : nil,
                 deadline: deadline
             )
             let elapsed = started.duration(to: .now)
@@ -430,7 +448,7 @@ final class S1MiniPolishProcessor: TextProcessor {
             Logger.ai.info(
                 "\(model.displayName, privacy: .public) polish: \(outcome.polished, privacy: .public) of \(outcome.paragraphs, privacy: .public) paragraphs in \(milliseconds, privacy: .public) ms\(kept, privacy: .public)"
             )
-            guard outcome.applied else { return baseOutput }
+            guard outcome.applied, outcome.text != text else { return baseOutput }
 
             var polishedText = outcome.text
             var changes = baseOutput.changes

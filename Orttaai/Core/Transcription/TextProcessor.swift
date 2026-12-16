@@ -50,8 +50,8 @@ final class RuleBasedTextProcessor: TextProcessor, VocabularyBiasProviding {
     private var cachedCompiledDictionaryRules: [CompiledDictionaryRule] = []
     private var cachedSnippetEntries: [SnippetEntry] = []
     private var cachedSnippetsByKey: [String: SnippetEntry] = [:]
-    /// Built lazily from the dictionary targets and dropped with them, so
-    /// the per-target caches are recomputed only when the dictionary changes.
+    /// Usage changes can reorder hints without changing the fuzzy matcher.
+    private var cachedWordBoostTerms: [WordBoostTerm]?
     private var cachedFuzzyMatcher: FuzzyDictionaryMatcher?
     private var memoryCacheIsDirty = true
     private var memoryChangeObserver: NSObjectProtocol?
@@ -92,8 +92,18 @@ final class RuleBasedTextProcessor: TextProcessor, VocabularyBiasProviding {
             let result = applyDictionary(to: resolvedText, entries: activeRules.dictionaryEntries)
             resolvedText = result.text
             changes.append(contentsOf: result.changes)
-            for entryID in result.appliedEntryIDs {
-                try? databaseManager.incrementDictionaryUsage(id: entryID)
+            // Usage writes do not invalidate the personal-memory cache. Update
+            // the ranking locally so the next session sees this dictation's hits.
+            for (id, count) in result.usage {
+                guard let index = cachedDictionaryEntries.firstIndex(where: { $0.id == id }) else { continue }
+                do {
+                    try databaseManager.incrementDictionaryUsage(id: id, by: count)
+                    cachedDictionaryEntries[index].usageCount += count
+                    cachedWordBoostTerms = nil
+                } catch {
+                    // Usage is best-effort. Keep the last persisted ranking.
+                    continue
+                }
             }
 
             // Fuzzy hits never bump usage counts: those order the recognizer
@@ -187,6 +197,7 @@ final class RuleBasedTextProcessor: TextProcessor, VocabularyBiasProviding {
             }
             cachedSnippetsByKey = snippetMap
             cachedFuzzyMatcher = nil
+            cachedWordBoostTerms = nil
             memoryCacheIsDirty = false
         }
         return ActivePersonalMemoryRules(
@@ -228,22 +239,25 @@ final class RuleBasedTextProcessor: TextProcessor, VocabularyBiasProviding {
     private func applyDictionary(
         to text: String,
         entries: [DictionaryEntry]
-    ) -> (text: String, changes: [String], appliedEntryIDs: [Int64]) {
+    ) -> (text: String, changes: [String], usage: [Int64: Int]) {
         var transformedText = text
         var changes: [String] = []
-        var appliedEntryIDs: [Int64] = []
+        var usage: [Int64: Int] = [:]
 
         let compiledRules = entries.isEmpty ? [] : cachedCompiledDictionaryRules
         for rule in compiledRules {
             let entry = rule.entry
-            // "email" -> Eimailar as a text rule rewrote every "email" you
-            // said; with Express listening, the sound decides each one.
-            guard !SoundAnchorStore.shared.decidesBySound(source: rule.source, target: entry.target) else { continue }
-
             let searchRange = NSRange(transformedText.startIndex..<transformedText.endIndex, in: transformedText)
             let matchCount = rule.regex.numberOfMatches(in: transformedText, options: [], range: searchRange)
             guard matchCount > 0 else { continue }
+            // Only consult sound anchors for phrases actually in the text.
+            guard !SoundAnchorStore.shared.decidesBySound(source: rule.source, target: entry.target) else { continue }
+            if let id = entry.id { usage[id] = matchCount }
 
+            // A lowercase identity rule ("claude" -> "claude") records usage
+            // without lowercasing a name or the first word of a sentence.
+            // Explicit case-changing rules ("NPM" -> "npm", "Kubectl" -> "kubectl") still apply.
+            if !entry.isCaseSensitive, rule.source == entry.target, entry.target == entry.target.lowercased() { continue }
             transformedText = rule.regex.stringByReplacingMatches(
                 in: transformedText,
                 options: [],
@@ -251,15 +265,9 @@ final class RuleBasedTextProcessor: TextProcessor, VocabularyBiasProviding {
                 withTemplate: rule.escapedTarget
             )
             changes.append("Dictionary: '\(entry.source)' -> '\(entry.target)' (\(matchCount)x)")
-
-            if let entryID = entry.id {
-                for _ in 0..<matchCount {
-                    appliedEntryIDs.append(entryID)
-                }
-            }
         }
 
-        return (transformedText, changes, appliedEntryIDs)
+        return (transformedText, changes, usage)
     }
 
     private func resolveSnippet(for text: String, snippets: [SnippetEntry]) -> SnippetEntry? {
@@ -355,16 +363,37 @@ enum SpokenFormattingFormatter {
     private static let breakCommandArticleGuard = #"(?<!\b(?:a|the|another|every|each|this|that|per|one) )"#
     private static let breakCommandFollowerGuard = #"(?![ \t]+(?:of|for|to|in|on|at|with|from|about|between|into)\b)"#
 
-    private static var paragraphBreakPattern: String {
+    private static let paragraphBreakPattern =
         #"[ \t]*[,;:]?[ \t]*(?<![\p{L}\p{N}_])"# + breakCommandArticleGuard
             + #"(?:new|next)[ \t]+paragraph(?![\p{L}\p{N}_])"# + breakCommandFollowerGuard
             + #"[.,;:]?"#
-    }
 
-    private static var lineBreakPattern: String {
+    private static let lineBreakPattern =
         #"[ \t]*[,;:]?[ \t]*(?<![\p{L}\p{N}_])"# + breakCommandArticleGuard
             + #"(?:new[ \t]+line|newline|next[ \t]+line)(?![\p{L}\p{N}_])"# + breakCommandFollowerGuard
             + #"[.,;:]?"#
+
+    // Compile once. A dictation can visit this formatter before and after
+    // Polish and each paragraph has its own list pass.
+    private static let breakCommands = [(paragraphBreakPattern, "\n\n"), (lineBreakPattern, "\n")].compactMap {
+        pattern, replacement -> (NSRegularExpression, String)? in
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return nil }
+        return (regex, replacement)
+    }
+    private static let orderedRegex = try? NSRegularExpression(
+        pattern: orderedMarkerPattern, options: [.caseInsensitive, .allowCommentsAndWhitespace]
+    )
+    private static let ordinalRegex = try? NSRegularExpression(
+        pattern: ordinalMarkerPattern, options: [.caseInsensitive, .allowCommentsAndWhitespace, .anchorsMatchLines]
+    )
+    private static let inlineRegex = try? NSRegularExpression(
+        pattern: inlineOrderedMarkerPattern, options: [.caseInsensitive, .allowCommentsAndWhitespace]
+    )
+    private static let bulletRegex = try? NSRegularExpression(
+        pattern: bulletMarkerPattern, options: [.caseInsensitive, .allowCommentsAndWhitespace]
+    )
+    private static let letterRegexes = [spokenLetterPattern, writtenLetterPattern].compactMap {
+        try? NSRegularExpression(pattern: $0, options: [.caseInsensitive, .anchorsMatchLines])
     }
 
     static func format(_ text: String) -> (text: String, changes: [String]) {
@@ -399,8 +428,7 @@ enum SpokenFormattingFormatter {
         var replacementCount = 0
         var value = text
 
-        for (pattern, breakText) in [(paragraphBreakPattern, "\n\n"), (lineBreakPattern, "\n")] {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { continue }
+        for (regex, breakText) in breakCommands {
             let range = NSRange(value.startIndex..<value.endIndex, in: value)
             let matches = regex.numberOfMatches(in: value, options: [], range: range)
             guard matches > 0 else { continue }
@@ -622,10 +650,7 @@ enum SpokenFormattingFormatter {
         var markers: [OrderedMarker] = []
         let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
 
-        if let regex = try? NSRegularExpression(
-            pattern: orderedMarkerPattern,
-            options: [.caseInsensitive, .allowCommentsAndWhitespace]
-        ) {
+        if let regex = orderedRegex {
             markers.append(contentsOf: regex.matches(in: text, options: [], range: nsRange).compactMap { match in
                 guard let fullRange = Range(match.range, in: text),
                       let numberRange = Range(match.range(at: 1), in: text),
@@ -636,10 +661,7 @@ enum SpokenFormattingFormatter {
             })
         }
 
-        if let ordinalRegex = try? NSRegularExpression(
-            pattern: ordinalMarkerPattern,
-            options: [.caseInsensitive, .allowCommentsAndWhitespace, .anchorsMatchLines]
-        ) {
+        if let ordinalRegex {
             markers.append(contentsOf: ordinalRegex.matches(in: text, options: [], range: nsRange).compactMap { match in
                 guard let fullRange = Range(match.range, in: text),
                       let ordinalRange = Range(match.range(at: 1), in: text),
@@ -650,10 +672,7 @@ enum SpokenFormattingFormatter {
             })
         }
 
-        if let inlineRegex = try? NSRegularExpression(
-            pattern: inlineOrderedMarkerPattern,
-            options: [.caseInsensitive, .allowCommentsAndWhitespace]
-        ) {
+        if let inlineRegex {
             markers.append(contentsOf: inlineRegex.matches(in: text, options: [], range: nsRange).compactMap { match in
                 guard let fullRange = Range(match.range, in: text),
                       let numberRange = Range(match.range(at: 1), in: text),
@@ -674,10 +693,7 @@ enum SpokenFormattingFormatter {
     }
 
     private static func bulletMarkers(in text: String) -> [TextMarker] {
-        guard let regex = try? NSRegularExpression(
-            pattern: bulletMarkerPattern,
-            options: [.caseInsensitive, .allowCommentsAndWhitespace]
-        ) else {
+        guard let regex = bulletRegex else {
             return []
         }
 
@@ -693,8 +709,7 @@ enum SpokenFormattingFormatter {
     private static func letterRun(in text: String) -> [LetterMarker]? {
         let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
         var markers: [LetterMarker] = []
-        for pattern in [spokenLetterPattern, writtenLetterPattern] {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .anchorsMatchLines]) else { continue }
+        for regex in letterRegexes {
             for match in regex.matches(in: text, range: nsRange) {
                 guard let range = Range(match.range, in: text) else { continue }
                 let letterRange = (1..<match.numberOfRanges).lazy
@@ -1022,11 +1037,14 @@ enum AutoParagraphFormatter {
         return paragraphs.map { $0.joined(separator: " ") }
     }
 
+    private static let sentenceRegex = try? NSRegularExpression(
+        pattern: #"(?<=[.!?][\"”’)]?)\s+(?=[\"“(]?[\p{Lu}\p{N}])"#
+    )
+
     /// Sentences end at . ! ? (with any closing quote) before a capital
     /// letter or digit, so "e.g. this" and "3.5 GB" stay whole.
     static func sentences(in text: String) -> [String] {
-        let pattern = #"(?<=[.!?][\"”’)]?)\s+(?=[\"“(]?[\p{Lu}\p{N}])"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [text] }
+        guard let regex = sentenceRegex else { return [text] }
         var sentences: [String] = []
         var start = text.startIndex
         for match in regex.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
@@ -1070,29 +1088,42 @@ extension RuleBasedTextProcessor: WordBoostVocabularyProviding {
     /// out: they are phrases to expand, not words the recognizer should write.
     func wordBoostTerms() -> [WordBoostTerm] {
         guard let rules = try? loadActiveRulesIfNeeded() else { return [] }
-        return Self.wordBoostTerms(from: rules.dictionaryEntries)
+        if let cachedWordBoostTerms { return cachedWordBoostTerms }
+        let terms = Self.wordBoostTerms(from: rules.dictionaryEntries)
+        cachedWordBoostTerms = terms
+        return terms
     }
 
     nonisolated static func wordBoostTerms(from entries: [DictionaryEntry]) -> [WordBoostTerm] {
-        var order: [String] = []
-        var targets: [String: String] = [:]
-        var aliases: [String: [String]] = [:]
+        // Group case variants and aliases before ranking. Choose the spelling
+        // of the most-used row, independent of the database's iteration order.
+        struct Group {
+            var text: String
+            var bestUsage: Int
+            var total = 0
+            var aliases: [String] = []
+            var seen: Set<String> = []
+        }
+        var groups: [String: Group] = [:]
         for entry in entries where entry.isActive {
             let target = entry.target.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !target.isEmpty else { continue }
             let key = target.lowercased()
-            if targets[key] == nil {
-                targets[key] = target
-                order.append(key)
+            var group = groups[key] ?? Group(text: target, bestUsage: entry.usageCount)
+            group.total += entry.usageCount
+            if entry.usageCount > group.bestUsage || (entry.usageCount == group.bestUsage && target < group.text) {
+                group.text = target
+                group.bestUsage = entry.usageCount
             }
             let source = entry.source.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !source.isEmpty, source.lowercased() != key,
-               !(aliases[key] ?? []).contains(where: { $0.lowercased() == source.lowercased() }) {
-                aliases[key, default: []].append(source)
+            let alias = source.lowercased()
+            if !alias.isEmpty, alias != key, group.seen.insert(alias).inserted {
+                group.aliases.append(source)
             }
+            groups[key] = group
         }
-        return order.compactMap { key in
-            targets[key].map { WordBoostTerm(text: $0, aliases: aliases[key] ?? []) }
-        }
+        return groups.sorted { lhs, rhs in
+            lhs.value.total == rhs.value.total ? lhs.key < rhs.key : lhs.value.total > rhs.value.total
+        }.map { WordBoostTerm(text: $0.value.text, aliases: $0.value.aliases) }
     }
 }

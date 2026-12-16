@@ -50,6 +50,7 @@ public nonisolated enum ParagraphPolish {
         _ text: String,
         protecting protected: [String] = [],
         hintedWords: [String] = [],
+        isKnownWord: ((String) -> Bool)? = nil,
         deadline: ContinuousClock.Instant,
         generate: (_ paragraph: String, _ deadline: ContinuousClock.Instant) throws -> String?
     ) -> PolishOutcome {
@@ -75,7 +76,10 @@ public nonisolated enum ParagraphPolish {
                     continue
                 }
                 let ownWords = protected.filter { paragraph.contains($0) }
-                switch PolishChecker.check(answer, against: paragraph, protecting: ownWords, hintedWords: hintedWords) {
+                switch PolishChecker.check(
+                    answer, against: paragraph, protecting: ownWords,
+                    hintedWords: hintedWords, isKnownWord: isKnownWord
+                ) {
                 case .accepted(let text):
                     pieces.append(text)
                     polished += 1
@@ -142,6 +146,7 @@ public actor S1MiniPolisher {
         protecting protected: [String] = [],
         wordHints: [String] = [],
         styling: String = "semi-formal",
+        isKnownWord: (@Sendable (String) -> Bool)? = nil,
         deadline: ContinuousClock.Instant
     ) throws -> PolishOutcome {
         try load()
@@ -151,6 +156,7 @@ public actor S1MiniPolisher {
             text,
             protecting: protected,
             hintedWords: boundedHints,
+            isKnownWord: isKnownWord,
             deadline: deadline
         ) { paragraph, deadline in
             let prompt = PolishPrompt.polishPrompt(

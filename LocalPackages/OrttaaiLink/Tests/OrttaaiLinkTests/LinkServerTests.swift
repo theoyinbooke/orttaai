@@ -263,6 +263,23 @@ struct LinkServerTests {
         #expect(record["id"] == Sample.mac)
         #expect(record["pair"] == "1")
     }
+
+    @Test func syncingUpdatesTheLinkedDevicesAppVersionFromUserAgent() async throws {
+        let server = try makeServer()
+        let app = Application(router: server.makeRouter())
+        try await app.test(.router) { client in
+            let token = try await link(server, client, id: Sample.windowsLike, kind: .windows)
+            #expect(await server.devices.devices.first?.appVersion == nil)
+            try await client.execute(
+                uri: "/link/v1/status",
+                method: .get,
+                headers: [.authorization: "Bearer \(token)", .userAgent: "Orttaai/1.26.0"]
+            ) { response in
+                #expect(response.status == .ok)
+            }
+            #expect(await server.devices.devices.first?.appVersion == "1.26.0")
+        }
+    }
 }
 
 extension Sample {

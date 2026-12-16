@@ -694,9 +694,11 @@ final class CoachVoice {
         defer { if !Task.isCancelled { speaking = nil } }
         var firstSound = onFirstSound
 
+        let effectiveSpeaker = speaker ?? CoachNaturalVoice.defaultNoteSpeaker
+
         // 0 ms replay path for cached utterances ("Hear again" or repeated opening).
-        if let speaker, let cacheWholeText {
-            let key = CacheKey(speaker: speaker.lowercased(), text: cacheWholeText)
+        if let cacheWholeText {
+            let key = CacheKey(speaker: effectiveSpeaker.lowercased(), text: cacheWholeText)
             if let cached = replayCache[key] {
                 streamPlayer.beginUtterance()
                 if streamPlayer.schedule(cached) {
@@ -708,8 +710,8 @@ final class CoachVoice {
             }
         }
 
-        let natural = speaker.map { CoachNaturalVoice.shared.canSpeak(as: $0) } ?? false
-        if natural, let speaker, let stream = await CoachNaturalVoice.shared.openStream(as: speaker) {
+        let natural = CoachNaturalVoice.shared.canSpeak(as: effectiveSpeaker)
+        if natural, let stream = await CoachNaturalVoice.shared.openStream(as: effectiveSpeaker) {
             guard !Task.isCancelled else {
                 await stream.cancel()
                 return
@@ -761,7 +763,7 @@ final class CoachVoice {
                 await streamPlayer.waitForDrain()
                 let fullText = cacheWholeText ?? collectedSentences.joined(separator: " ")
                 if !fullText.isEmpty {
-                    rememberReplay(recordedSamples, key: CacheKey(speaker: speaker.lowercased(), text: fullText))
+                    rememberReplay(recordedSamples, key: CacheKey(speaker: effectiveSpeaker.lowercased(), text: fullText))
                 }
                 return
             }

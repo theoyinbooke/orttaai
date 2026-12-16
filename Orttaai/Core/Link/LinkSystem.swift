@@ -6,6 +6,7 @@
 // advertisement. From My Local AI Link's MacSystem.
 
 import Foundation
+import os
 import SystemConfiguration
 
 enum LinkMacNames {
@@ -75,9 +76,10 @@ enum LinkTailscaleApp {
 final class LinkBonjourAdvertiser: NSObject, NetServiceDelegate {
     private var service: NetService?
     private var published: (name: String, port: Int)?
+    private let logger = Logger(subsystem: "com.orttaai.link", category: "bonjour")
 
-    func advertise(name: String, port: Int, record: [String: String]) {
-        if published?.name != name || published?.port != port {
+    func advertise(name: String, port: Int, record: [String: String], force: Bool = false) {
+        if force || published?.name != name || published?.port != port {
             service?.stop()
             let service = NetService(domain: "local.", type: "_orttaai._tcp.", name: name, port: Int32(port))
             service.delegate = self
@@ -92,6 +94,14 @@ final class LinkBonjourAdvertiser: NSObject, NetServiceDelegate {
         service?.stop()
         service = nil
         published = nil
+    }
+
+    nonisolated func netService(_ sender: NetService, didNotPublish errorDict: [String: NSNumber]) {
+        Task { @MainActor [weak self] in
+            guard let self, self.service === sender else { return }
+            self.published = nil
+            self.logger.warning("Bonjour advertisement failed: \(errorDict, privacy: .public)")
+        }
     }
 }
 
@@ -135,7 +145,7 @@ nonisolated final class LinkUdpDiscoveryResponder: @unchecked Sendable {
     private var replyWindowStart: UInt64 = 0
     private var repliesInWindow = 0
 
-    func update(id: String, name: String, fingerprint: String, hosts: [String], port: Int, linking: Bool) {
+    func update(id: String, name: String, fingerprint: String, hosts: [String], port: Int, linking: Bool, forceRestart: Bool = false) {
         let payload = ReplyPayload(
             id: id,
             name: name,
@@ -149,7 +159,8 @@ nonisolated final class LinkUdpDiscoveryResponder: @unchecked Sendable {
         payloadData = encoded
         lock.unlock()
         queue.async { [weak self] in
-            self?.ensureListening()
+            guard let self else { return }
+            self.ensureListening(forceRestart: forceRestart)
         }
     }
 
@@ -184,8 +195,8 @@ nonisolated final class LinkUdpDiscoveryResponder: @unchecked Sendable {
         }
     }
 
-    private func ensureListening() {
-        guard sockFD < 0 else { return }
+    private func ensureListening(forceRestart: Bool = false) {
+        guard forceRestart || sockFD < 0 else { return }
         let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else { return }
 
@@ -216,6 +227,7 @@ nonisolated final class LinkUdpDiscoveryResponder: @unchecked Sendable {
             return
         }
 
+        let previousSource = source
         sockFD = fd
         let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         src.setEventHandler { [weak self] in
@@ -226,6 +238,7 @@ nonisolated final class LinkUdpDiscoveryResponder: @unchecked Sendable {
         }
         src.resume()
         source = src
+        previousSource?.cancel()
     }
 
     private func drainIncoming(fd: Int32) {
