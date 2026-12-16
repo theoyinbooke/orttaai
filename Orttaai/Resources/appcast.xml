@@ -6,6 +6,16 @@
         <description>Most recent changes with links to updates.</description>
         <language>en</language>
         <item>
+            <title>1.26.0</title>
+            <pubDate>Tue, 15 Dec 2026 19:34:58 -0600</pubDate>
+            <link>https://github.com/theoyinbooke/orttaai</link>
+            <sparkle:version>1.26.0</sparkle:version>
+            <sparkle:shortVersionString>1.26.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/theoyinbooke/orttaai/releases/download/v1.26.0/Orttaai-1.26.0.dmg" length="28005602" type="application/octet-stream" sparkle:edSignature="bhKDsMtYB1z0LxX62mSGugGrRApZvJ0T9CDedBB0DF986hZJ06sVRBdfRSg50labARp2OHDWdOCTrG+DnI03CA==" />
+        </item>
+        <item>
             <title>1.25.1</title>
             <pubDate>Mon, 14 Dec 2026 19:16:59 -0600</pubDate>
             <link>https://github.com/theoyinbooke/orttaai</link>
