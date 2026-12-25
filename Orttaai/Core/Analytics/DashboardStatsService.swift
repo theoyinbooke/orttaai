@@ -45,7 +45,7 @@ nonisolated final class DashboardStatsService {
                 words: 0,
                 dictations: 0
             )
-            row.words += record.text.split(whereSeparator: \.isWhitespace).count
+            row.words += WordCount.of(record.text)
             row.dictations += 1
             rows[key] = row
         }
@@ -276,7 +276,7 @@ nonisolated final class DashboardStatsService {
     // MARK: - Helpers
 
     private func countWords(in text: String) -> Int {
-        text.split(whereSeparator: \.isWhitespace).count
+        WordCount.of(text)
     }
 
     private func calculateWPM(words: Int, recordingMs: Int) -> Int {
