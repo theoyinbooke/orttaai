@@ -426,6 +426,11 @@ from the build folder on MyExtSSD. This happens only when Xcode's test daemon
 launches the host through launchd, and the committed phase 1 build hangs the
 same way, so the cause isn't Coach's code.
 
+Cause, found 2026-12-25: macOS was asking whether the Debug app may use files
+on a removable volume, and a host started by launchd waits for the answer. A
+host started from a terminal uses the terminal's access. `scripts/run_tests.py`
+does the direct launch below for you.
+
 Launching the built test host directly, with the same library paths and
 injected libraries the runner uses, runs the whole suite. Phases 2 and 3
 passed that way: 974 tests, 10 skipped, 0 failures. The recipe, with paths

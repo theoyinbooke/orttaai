@@ -6,8 +6,16 @@ Run via Xcode: `Cmd+U`
 Run via CLI:
 
 ```bash
-xcodebuild test -scheme Orttaai -destination 'platform=macOS'
+scripts/run_tests.py                              # build, then the whole suite
+scripts/run_tests.py DatabaseManagerTests         # one class, or Class/testName
+scripts/run_tests.py --no-build SyncV2Tests       # reuse the last build
 ```
+
+The script builds into one folder (`.build/codex/DerivedData`, or
+`ORTTAAI_DERIVED_DATA_PATH`) so later builds are incremental, and starts the
+test hosts itself. `xcodebuild test` also works, but when the build folder is
+on an external drive macOS can ask for access to it, and the tests wait
+without a word until someone answers.
 
 ### Test Coverage
 
