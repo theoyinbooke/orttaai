@@ -39,6 +39,20 @@ nonisolated enum WhatsNewCatalog {
     static let maxDetailLength = 140
 
     static let releases: [WhatsNewRelease] = [
+        WhatsNewRelease(version: "1.26.1", items: [
+            WhatsNewItem(
+                id: "1.26.1-safe-dictations",
+                title: "Your words are kept",
+                detail: "If Orttaai quits while polishing, your dictation is waiting in History, unpolished, the next time it opens.",
+                art: .symbol("checkmark.shield")
+            ),
+            WhatsNewItem(
+                id: "1.26.1-external-drive",
+                title: "Steadier on external drives",
+                detail: "With models on an external drive, a brief disconnect no longer crashes Orttaai while it polishes.",
+                art: .symbol("externaldrive")
+            ),
+        ]),
         WhatsNewRelease(version: "1.26.0", items: [
             WhatsNewItem(
                 id: "1.26.0-faster-polish",
