@@ -201,10 +201,13 @@ final class MockTextProcessor: TextProcessor, VocabularyBiasProviding {
     var rewrite: (String) -> String = { $0 }
     /// Thrown by `process`, standing in for a dictionary that can't be read.
     var error: Error?
+    /// Runs while `process` is under way, standing in for the polish model.
+    var duringPolish: (() async -> Void)?
     private(set) var inputs: [TextProcessorInput] = []
 
     func process(_ input: TextProcessorInput) async throws -> TextProcessorOutput {
         inputs.append(input)
+        await duringPolish?()
         if let error { throw error }
         return TextProcessorOutput(text: rewrite(input.rawTranscript), changes: [])
     }
@@ -267,6 +270,22 @@ final class FailingHistoryStore: TranscriptionHistoryStoring {
         return _saveAttempts
     }
 
+    func saveUnfinishedDictation(
+        transcript: String,
+        appName: String?,
+        bundleID: String?,
+        recordingMs: Int,
+        modelId: String,
+        audioDevice: String?,
+        createdAt: Date
+    ) throws -> Int64 {
+        throw WriteError()
+    }
+
+    func discardUnfinishedDictation(id: Int64) throws {
+        throw WriteError()
+    }
+
     func saveTranscriptionEntry(
         text: String,
         appName: String?,
@@ -277,7 +296,8 @@ final class FailingHistoryStore: TranscriptionHistoryStoring {
         audioDevice: String?,
         rawText: String?,
         latency: DictationLatencyTelemetry,
-        injectionMethod: String?
+        injectionMethod: String?,
+        finishing unfinishedID: Int64?
     ) throws -> Int64 {
         lock.lock()
         _saveAttempts += 1
@@ -375,12 +395,15 @@ final class MockSelectionCapture: SelectionCapturing {
 /// without a live LLM.
 final class MockEditProcessor: EditCommandProcessing {
     var outcome: EditCommandOutcome = .edited(text: "EDITED")
+    /// Runs while the edit is under way, standing in for the edit model.
+    var duringEdit: (() -> Void)?
     private(set) var receivedSelections: [String] = []
     private(set) var receivedInstructions: [String] = []
 
     func performEdit(selection: String, instruction: String) async -> EditCommandOutcome {
         receivedSelections.append(selection)
         receivedInstructions.append(instruction)
+        duringEdit?()
         return outcome
     }
 
@@ -950,6 +973,116 @@ final class DictationCoordinatorTests: XCTestCase {
             historyWasVisibleAtInjection,
             "A completed transcript must survive even if the destination app fails during delivery"
         )
+    }
+
+    // MARK: - Interrupted during Polish
+
+    /// The database a killed app leaves behind: the files as they are on
+    /// disk at that moment, without closing or checkpointing anything.
+    private func filesLeftByAKilledApp(_ store: URL) throws -> URL {
+        let copy = store.deletingLastPathComponent().appendingPathComponent("\(UUID().uuidString).db")
+        for suffix in ["", "-wal"] {
+            try FileManager.default.copyItem(atPath: store.path + suffix, toPath: copy.path + suffix)
+        }
+        return copy
+    }
+
+    /// Points the coordinator at a database on disk, as in the app.
+    @MainActor
+    private func useDatabaseOnDisk() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("interrupted-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let store = folder.appendingPathComponent("orttaai.db")
+        databaseManager = try DatabaseManager(dbQueue: DatabasePool(path: store.path))
+        coordinator = DictationCoordinator(
+            audioService: audioService,
+            transcriptionService: transcriptionService,
+            textProcessor: textProcessor,
+            injectionService: injectionService,
+            databaseManager: databaseManager,
+            settings: settings,
+            selectionCapture: selectionCapture,
+            editProcessor: editProcessor,
+            editLearner: editLearner,
+            now: { [weak self] in self?.gestureNow ?? Date() }
+        )
+        coordinator.timing = quickTiming()
+        return store
+    }
+
+    @MainActor
+    func testDictationInterruptedDuringPolishIsInHistoryAfterRelaunch() async throws {
+        let store = try useDatabaseOnDisk()
+        audioService.activeInputDeviceName = "AirPods Pro"
+        textProcessor.rewrite = { _ in "Hello, world." }
+        var leftBehind: URL?
+        textProcessor.duringPolish = { leftBehind = try? self.filesLeftByAKilledApp(store) }
+        let saidAt = Date()
+
+        await dictate("Hello world")
+
+        // The app died here: relaunch on what was on disk at that moment.
+        let relaunched = try DatabaseManager(dbQueue: DatabasePool(path: XCTUnwrap(leftBehind).path))
+        XCTAssertEqual(try relaunched.fetchRecent().count, 0, "Polish was still running")
+        XCTAssertEqual(try relaunched.recoverUnfinishedDictations(), 1)
+        let rows = try relaunched.fetchRecent()
+        XCTAssertEqual(rows.map(\.text), ["Hello world"], "The words as they were heard")
+        XCTAssertEqual(rows.first?.audioDevice, "AirPods Pro")
+        XCTAssertEqual(rows.first?.recordingDurationMs, 700)
+        XCTAssertEqual(try XCTUnwrap(rows.first).createdAt.timeIntervalSince(saidAt), 0, accuracy: 10, "Dated when it was said")
+
+        // The launch after that finds nothing more to recover.
+        XCTAssertEqual(try relaunched.recoverUnfinishedDictations(), 0)
+        XCTAssertEqual(try relaunched.fetchRecent().count, 1)
+
+        // The same dictation without a crash: once in history, polished.
+        XCTAssertEqual(try databaseManager.recoverUnfinishedDictations(), 0)
+        let finished = try databaseManager.fetchRecent()
+        XCTAssertEqual(finished.map(\.text), ["Hello, world."])
+        XCTAssertEqual(finished.map(\.rawText), ["Hello world"])
+        XCTAssertEqual(injectionService.injectedTexts, ["Hello, world."])
+    }
+
+    @MainActor
+    func testDictationIsInHistoryOnceWhenPolishFails() async throws {
+        textProcessor.error = NSError(domain: "polish", code: 1)
+
+        await dictate("Hello world")
+
+        XCTAssertEqual(try databaseManager.fetchRecent().map(\.text), ["Hello world"])
+        XCTAssertEqual(try databaseManager.recoverUnfinishedDictations(), 0)
+        XCTAssertEqual(injectionService.injectedTexts, ["Hello world"])
+    }
+
+    @MainActor
+    func testDictationThatCouldNotBeKeptIsNotRiskedOnPolish() async throws {
+        try await databaseManager.dbQueue.write { try $0.execute(sql: "DROP TABLE unfinished_dictation") }
+
+        await dictate("Hello world")
+
+        XCTAssertEqual(textProcessor.inputs.map(\.deferPolish), [true])
+        XCTAssertEqual(injectionService.injectedTexts, ["Hello world"])
+    }
+
+    @MainActor
+    func testInstructionInterruptedDuringTheEditIsInHistoryAfterRelaunch() async throws {
+        let store = try useDatabaseOnDisk()
+        selectionCapture.peekResult = .captured(CapturedSelection(text: "old sentence", method: .axRead))
+        editProcessor.outcome = .edited(text: "Old.")
+        var leftBehind: URL?
+        editProcessor.duringEdit = { leftBehind = try? self.filesLeftByAKilledApp(store) }
+
+        await dictate("Make this shorter.")
+
+        let relaunched = try DatabaseManager(dbQueue: DatabasePool(path: XCTUnwrap(leftBehind).path))
+        XCTAssertEqual(try relaunched.recoverUnfinishedDictations(), 1)
+        XCTAssertEqual(try relaunched.fetchRecent().map(\.text), ["Make this shorter."])
+
+        // Without a crash there's only the edit.
+        _ = try await waitForTranscription()
+        XCTAssertEqual(try databaseManager.recoverUnfinishedDictations(), 0)
+        XCTAssertEqual(try databaseManager.fetchRecent().map(\.entryKind), ["edit"])
     }
 
     @MainActor

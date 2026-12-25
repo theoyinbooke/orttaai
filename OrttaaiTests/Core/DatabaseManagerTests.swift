@@ -185,6 +185,36 @@ final class DatabaseManagerTests: XCTestCase {
         XCTAssertEqual(records.count, 0)
     }
 
+    func testClearingHistoryAlsoForgetsUnfinishedDictations() throws {
+        _ = try db.saveUnfinishedDictation(
+            transcript: "Hello", appName: nil, bundleID: nil, recordingMs: 1000, modelId: "test", audioDevice: nil
+        )
+
+        try db.deleteAll()
+
+        XCTAssertEqual(try db.recoverUnfinishedDictations(), 0)
+        XCTAssertEqual(try db.fetchRecent().count, 0)
+    }
+
+    func testRecoveredDictationKeepsWhereAndWhenItWasSaid() throws {
+        let saidAt = Date(timeIntervalSince1970: 1_700_000_000)
+        _ = try db.saveUnfinishedDictation(
+            transcript: " Hello ", appName: "Notes", bundleID: "com.apple.Notes", recordingMs: 1200,
+            modelId: "test", audioDevice: "Mic", createdAt: saidAt
+        )
+
+        XCTAssertEqual(try db.recoverUnfinishedDictations(), 1)
+
+        let row = try XCTUnwrap(db.fetchRecent().first)
+        XCTAssertEqual(row.text, "Hello")
+        XCTAssertEqual(row.targetAppName, "Notes")
+        XCTAssertEqual(row.targetAppBundleID, "com.apple.Notes")
+        XCTAssertEqual(row.recordingDurationMs, 1200)
+        XCTAssertEqual(row.audioDevice, "Mic")
+        XCTAssertEqual(row.createdAt, saidAt)
+        XCTAssertNil(row.injectionMethod, "It was never inserted anywhere")
+    }
+
     func testDeleteAllCreatesRecoverableBackupForFileBackedDatabase() throws {
         let fileManager = FileManager.default
         let tempRoot = fileManager.temporaryDirectory

@@ -79,7 +79,7 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
     public let maxContextLength: Int
     /// Seconds from the call to a ready context.
     public let loadSeconds: TimeInterval
-    /// The weights' size on disk (memory-mapped, so mostly not counted against the app).
+    /// The weights' size, which is also about the memory they take: they are read in, not memory-mapped.
     public let modelBytes: UInt64
 
     private static let backend: Void = {
@@ -125,6 +125,12 @@ public nonisolated final class LlamaRunner: @unchecked Sendable {
         devices[1] = nil
 
         var modelParams = llama_model_default_params()
+        // Read the weights into memory instead of mapping the file. A mapped
+        // model needs its drive for as long as it's loaded: once an external
+        // one drops out, even if it comes straight back, the next page the
+        // model touches can't be read and macOS kills the app with SIGBUS.
+        // Read in, the drive only matters here, and a failed read is an error.
+        modelParams.load_mode = LLAMA_LOAD_MODE_NONE
         if useGPU {
             modelParams.n_gpu_layers = 999
         } else {
