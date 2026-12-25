@@ -2738,6 +2738,7 @@ final class DatabaseManager {
 
     func observeTranscriptions(
         limit: Int? = 50,
+        onError: ((Error) -> Void)? = nil,
         onChange: @escaping ([Transcription]) -> Void
     ) -> DatabaseCancellable {
         let observation = ValueObservation.tracking { db in
@@ -2754,6 +2755,7 @@ final class DatabaseManager {
             in: dbQueue,
             onError: { error in
                 Logger.database.error("Observation error: \(error.localizedDescription)")
+                onError?(error)
             },
             onChange: onChange
         )

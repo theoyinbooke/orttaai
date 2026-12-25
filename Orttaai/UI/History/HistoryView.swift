@@ -9,6 +9,9 @@ import OrttaaiSyncCore
 
 struct HistoryView: View {
     @State private var entries: [HistoryTableEntry] = []
+    /// False until the first read arrives, so an empty page isn't mistaken
+    /// for an empty history.
+    @State private var hasLoaded = false
     @State private var searchText = ""
     @State private var observation: DatabaseCancellable?
     @State private var detailEntry: HistoryTableEntry?
@@ -35,9 +38,12 @@ struct HistoryView: View {
             let showLatency = width >= 1_060
             let showModel = width >= 1_280
             let appColumnWidth: CGFloat = width < 880 ? 96 : 132
+            // Searching reads every transcript, so do it once per update and
+            // never per row.
+            let filteredEntries = self.filteredEntries
 
             VStack(alignment: .leading, spacing: Spacing.lg) {
-                header
+                header(shownCount: filteredEntries.count)
 
                 if let errorMessage {
                     Text(errorMessage)
@@ -60,7 +66,7 @@ struct HistoryView: View {
                 }
 
                 if entries.isEmpty {
-                    emptyState
+                    if hasLoaded { emptyState }
                 } else if filteredEntries.isEmpty {
                     noResultsState
                 } else {
@@ -110,7 +116,6 @@ struct HistoryView: View {
         }
         .background(Color.Orttaai.bgPrimary)
         .onAppear {
-            loadEntries()
             startObservation()
         }
         .onDisappear {
@@ -170,7 +175,7 @@ struct HistoryView: View {
         }
     }
 
-    private var header: some View {
+    private func header(shownCount: Int) -> some View {
         VStack(alignment: .leading, spacing: Spacing.md) {
             HStack(alignment: .top) {
                 Text("History")
@@ -179,7 +184,7 @@ struct HistoryView: View {
 
                 Spacer()
 
-                Text("\(filteredEntries.count) / \(entries.count)")
+                Text("\(shownCount) / \(entries.count)")
                     .font(.Orttaai.secondary)
                     .foregroundStyle(Color.Orttaai.textTertiary)
                     .padding(.horizontal, Spacing.md)
@@ -483,6 +488,7 @@ struct HistoryView: View {
             devices = (try? db.fetchDictationDevices()) ?? DictationDevices()
             let records = try db.fetchAllTranscriptions()
             entries = makeTableEntries(from: records)
+            hasLoaded = true
             errorMessage = nil
         } catch {
             errorMessage = "Couldn't load history."
@@ -490,14 +496,21 @@ struct HistoryView: View {
         }
     }
 
+    /// Its first value is the whole history, read off the main thread.
     private func startObservation() {
         do {
             let db = try DatabaseManager()
-            observation = db.observeTranscriptions(limit: nil) { [self] records in
+            observation = db.observeTranscriptions(limit: nil, onError: { [self] _ in
+                hasLoaded = true
+                errorMessage = "Couldn't load history."
+            }) { [self] records in
                 devices = (try? DatabaseManager().fetchDictationDevices()) ?? devices
                 entries = makeTableEntries(from: records)
+                hasLoaded = true
             }
         } catch {
+            hasLoaded = true
+            errorMessage = "Couldn't load history."
             Logger.database.error("Failed to start observation: \(error.localizedDescription)")
         }
     }
