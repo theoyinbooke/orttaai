@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -162,6 +163,8 @@ def main() -> None:
                 host.wait()
             subprocess.run(["defaults", "delete", host_id(name)], capture_output=True)
             (Path.home() / "Library/Preferences" / f"{host_id(name)}.plist").unlink(missing_ok=True)
+            # SharedDefaultsLock's file.
+            (Path(tempfile.gettempdir()) / f"orttaai-tests-dictation-settings-{host_id(name)}.lock").unlink(missing_ok=True)
     print(f"Ran {total} tests ({skipped} skipped, {failures} failed) in {time.time() - started:.0f}s with {len(hosts)} host(s)")
     sys.exit(1 if broken or failures else 0)
 
