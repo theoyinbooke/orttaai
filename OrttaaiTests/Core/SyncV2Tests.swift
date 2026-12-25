@@ -546,4 +546,22 @@ final class SyncV2Tests: XCTestCase {
         try db.dequeueSemanticIndex(transcriptionIDs: sources.compactMap(\.id))
         XCTAssertEqual(try db.semanticIndexQueueCount(), 0)
     }
+
+    // MARK: Summary
+
+    func testSummaryCountsEachDictationOnceEverywhere() throws {
+        for text in ["one two three", "four five"] {
+            try db.saveTranscription(text: text, appName: "Notes", recordingMs: 1_000, processingMs: 100, modelId: "m", audioDevice: nil)
+        }
+        let id = SyncRecordID.macSummary(macDeviceID: DeviceIdentity.currentID)
+        try queue.write { try SyncLedger.noteRecordChange(in: $0, recordID: id, payload: Data("{}".utf8)) }
+
+        let payload = try XCTUnwrap(try store.outgoingRecord(for: id)?.envelope.payload)
+        let summary = try PayloadCoder.decode(MacSummaryPayload.self, from: payload)
+        XCTAssertEqual(summary.totals.dictations, 2)
+        XCTAssertEqual(summary.totals.words, 5)
+        XCTAssertEqual(summary.totals.recordingMs, 2_000)
+        XCTAssertEqual(summary.perDevice.values.map(\.words), [5])
+        XCTAssertEqual(summary.recentDays.map(\.words).reduce(0, +), 5)
+    }
 }

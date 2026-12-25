@@ -77,9 +77,7 @@ nonisolated extension MacSyncStore {
     /// One page of the change feed: the current version of each record
     /// changed after `cursor` that `reads` lets the device have.
     func linkChanges(after cursor: Int64, limit: Int, reads: (SyncRecordID) -> Bool) throws -> LinkChanges {
-        // A write: building this Mac's own device record or summary reads
-        // through the same path as sending them to iCloud.
-        try dbQueue.write { db in
+        try dbQueue.read { db in
             let rows = try SyncSchema.changes(after: cursor, limit: limit, in: db)
             var records: [SyncEnvelope] = []
             for row in rows {
