@@ -33,7 +33,13 @@ final class MockAudioCaptureService: AudioCapturing {
         }
     }
 
-    var capturedSampleCount: Int { mockSamples.count }
+    /// How often a polling loop asked how much was recorded: one count per
+    /// background-decode poll, and at least one per silence-monitor poll.
+    private(set) var pollCount = 0
+    var capturedSampleCount: Int {
+        pollCount += 1
+        return mockSamples.count
+    }
 
     func currentSamplesSnapshot(from startIndex: Int) -> [Float] {
         requestedSnapshotStarts.append(startIndex)
@@ -417,9 +423,11 @@ final class DictationCoordinatorTests: XCTestCase {
         "expressWordBoostEnabled",
         "learnFromEditsEnabled"
     ]
-    /// Deterministic gesture clock. Recording durations still use real time;
-    /// only tap/hold disambiguation reads this.
+    /// Deterministic gesture clock, for tap/hold disambiguation.
     var gestureNow = Date()
+    /// Deterministic recording clock: a recording is exactly as long as
+    /// `record(for:)` says, however busy the machine is.
+    var recordingNow = Date()
     /// Every recording-end trace the coordinator emitted, oldest first.
     var recordedEnds: [RecordingEndTrace] = []
     let editLearner = RecordingEditLearner()
@@ -450,6 +458,7 @@ final class DictationCoordinatorTests: XCTestCase {
         settings = AppSettings()
 
         gestureNow = Date()
+        recordingNow = Date()
         coordinator = DictationCoordinator(
             audioService: audioService,
             transcriptionService: transcriptionService,
@@ -462,11 +471,18 @@ final class DictationCoordinatorTests: XCTestCase {
             editLearner: editLearner,
             now: { [weak self] in self?.gestureNow ?? Date() }
         )
+        coordinator.timing = quickTiming()
         recordedEnds = []
         coordinator.recordingEndSink = { [weak self] in self?.recordedEnds.append($0) }
     }
 
+    @MainActor
     override func tearDownWithError() throws {
+        // A recording left running would keep polling until the process ends.
+        // Winding the clock back makes it too short to be transcribed.
+        recordingNow = .distantPast
+        coordinator.stopRecording()
+
         // These settings write through @AppStorage to the Debug app's real
         // defaults domain. Restore the pre-test values so a test microphone
         // ID or hands-free toggle can never alter the app launched afterward.
@@ -576,7 +592,7 @@ final class DictationCoordinatorTests: XCTestCase {
         coordinator.startRecording()
         XCTAssertEqual(editLearner.finishCount, 1, "starting a dictation ends the previous watch")
         XCTAssertEqual(editLearner.preparedCount, 1, "the target app is readied while recording")
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
         _ = await waitUntil { self.coordinator.state == .idle }
 
@@ -587,9 +603,9 @@ final class DictationCoordinatorTests: XCTestCase {
     func testBlockedDictationIsNotWatched() async {
         injectionService.mockResult = .blockedSecureField
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
-        try? await Task.sleep(nanoseconds: 500_000_000)
+        await waitForProcessing()
 
         XCTAssertEqual(editLearner.watchedTexts, [])
     }
@@ -598,29 +614,38 @@ final class DictationCoordinatorTests: XCTestCase {
     func testSecureFieldBlock() async {
         injectionService.mockResult = .blockedSecureField
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
 
-        // Wait for async processing
-        try? await Task.sleep(nanoseconds: 500_000_000)
-
-        if case .error(let message) = coordinator.state {
-            XCTAssertEqual(message, "Can't dictate into password fields")
-        }
-        // Note: might be .idle if autoDismiss already fired
+        await waitForProcessing()
+        XCTAssertEqual(coordinator.state, .error(message: "Can't dictate into password fields"))
     }
 
     @MainActor
     func testErrorAutoDismiss() async {
         audioService.shouldFail = true
+        coordinator.timing.errorDismissNs = 100_000_000
         coordinator.startRecording()
 
-        // Should be in error state
-        if case .error = coordinator.state {
-            // Wait for auto-dismiss (2s + buffer)
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
-            XCTAssertEqual(coordinator.state, .idle, "Error should auto-dismiss to idle")
+        guard case .error = coordinator.state else {
+            return XCTFail("Expected error state, got \(coordinator.state)")
         }
+        let dismissed = await waitUntil { self.coordinator.state == .idle }
+        XCTAssertTrue(dismissed, "Error should auto-dismiss to idle")
+    }
+
+    /// The tests shorten these waits, so the app's own values are pinned here.
+    @MainActor
+    func testTheAppsOwnTimingIsUnchanged() {
+        let timing = DictationCoordinator.Timing()
+        XCTAssertEqual(timing.backgroundDecodePollNs, 250_000_000)
+        XCTAssertEqual(timing.silenceMonitorPollNs, 250_000_000)
+        XCTAssertEqual(timing.countdownTickNs, 1_000_000_000)
+        XCTAssertEqual(timing.audioHealthCheckNs, 800_000_000)
+        XCTAssertEqual(timing.audioRecoveryNs, 500_000_000)
+        XCTAssertEqual(timing.errorDismissNs, 2_000_000_000)
+        XCTAssertEqual(timing.historySaveRetryNs, 250_000_000)
+        XCTAssertEqual(timing.recordingNow().timeIntervalSinceNow, 0, accuracy: 1)
     }
 
     @MainActor
@@ -629,7 +654,7 @@ final class DictationCoordinatorTests: XCTestCase {
         await transcriptionService.setLiveSnapshotStart(16_000)
 
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 350_000_000)
+        await record(for: 0.35)
         coordinator.stopRecording()
 
         let starts = await transcriptionService.processedLiveAudioStarts
@@ -647,7 +672,7 @@ final class DictationCoordinatorTests: XCTestCase {
         await transcriptionService.setLiveSnapshotStart(nil)
 
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 350_000_000)
+        await record(for: 0.35)
         coordinator.stopRecording()
 
         let starts = await transcriptionService.processedLiveAudioStarts
@@ -658,7 +683,7 @@ final class DictationCoordinatorTests: XCTestCase {
     @MainActor
     func testStartRecordingDecodesSilentlyWithoutPartialInsertion() async {
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 350_000_000)
+        await record(for: 0.35)
 
         let beginCallCount = await transcriptionService.beginLiveSessionCallCount
         let transcribeCount = await transcriptionService.transcribeCallCount
@@ -679,7 +704,7 @@ final class DictationCoordinatorTests: XCTestCase {
         settings.vocabularyBiasEnabled = true
 
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
         _ = await waitUntil { self.coordinator.state == .idle }
 
@@ -694,7 +719,7 @@ final class DictationCoordinatorTests: XCTestCase {
         settings.vocabularyBiasEnabled = false
 
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
         _ = await waitUntil { self.coordinator.state == .idle }
 
@@ -707,7 +732,7 @@ final class DictationCoordinatorTests: XCTestCase {
     func testStopRecordingFinalizesSilentBackgroundSessionOnce() async {
         audioService.mockSamples = Array(repeating: 0.1, count: 40_000)
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
 
         _ = await waitUntil { self.coordinator.state == .idle }
@@ -725,7 +750,7 @@ final class DictationCoordinatorTests: XCTestCase {
         textProcessor.error = NSError(domain: "dictionary", code: 1)
         audioService.mockSamples = Array(repeating: 0.1, count: 40_000)
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
 
         _ = await waitUntil { self.coordinator.state == .idle }
@@ -742,10 +767,10 @@ final class DictationCoordinatorTests: XCTestCase {
         audioService.mockSamples = Array(repeating: 0.1, count: 40_000)
 
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
 
-        try? await Task.sleep(nanoseconds: 500_000_000)
+        await waitForProcessing()
 
         let loadedModelNames = await transcriptionService.loadedModelNames
         XCTAssertEqual(loadedModelNames, [selectedModelId])
@@ -766,12 +791,12 @@ final class DictationCoordinatorTests: XCTestCase {
         audioService.mockSamples = Array(repeating: 0.1, count: 40_000)
 
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 300_000_000)
+        await record(for: 0.3)
         let loadedWhileRecording = await transcriptionService.loadedModelNames
         XCTAssertEqual(loadedWhileRecording, [selectedModelId], "loaded while the key is still held")
 
         // Long enough to count as a dictation.
-        try? await Task.sleep(nanoseconds: 400_000_000)
+        await record(for: 0.4)
         coordinator.stopRecording()
         _ = await waitUntil { self.coordinator.state == .idle }
         let loadedModelNames = await transcriptionService.loadedModelNames
@@ -781,10 +806,11 @@ final class DictationCoordinatorTests: XCTestCase {
 
     @MainActor
     func testAKeyPressWhileAMessageShowsStartsANewDictation() async {
+        coordinator.timing.errorDismissNs = 1_000_000_000
         injectionService.mockResult = .failedAllMethods
         audioService.mockSamples = Array(repeating: 0.1, count: 40_000)
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
         let showedMessage = await waitUntil {
             if case .error = self.coordinator.state { return true }
@@ -798,9 +824,9 @@ final class DictationCoordinatorTests: XCTestCase {
             return XCTFail("the press must start recording, not be ignored (state: \(coordinator.state))")
         }
         // The old message's timer must not end the new recording.
-        try? await Task.sleep(nanoseconds: 2_200_000_000)
+        try? await Task.sleep(nanoseconds: 1_200_000_000)
         guard case .recording = coordinator.state else {
-            return XCTFail("still recording after the old message's two seconds (state: \(coordinator.state))")
+            return XCTFail("still recording after the old message's timer (state: \(coordinator.state))")
         }
         coordinator.stopRecording()
         _ = await waitUntil {
@@ -817,7 +843,7 @@ final class DictationCoordinatorTests: XCTestCase {
         audioService.mockSamples = Array(repeating: 0.1, count: 40_000)
 
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
 
         _ = await waitUntil { self.coordinator.state == .idle }
@@ -832,7 +858,7 @@ final class DictationCoordinatorTests: XCTestCase {
         audioService.mockSamples = Array(repeating: 0.1, count: 1_600)
 
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
 
         guard case .error(let message) = coordinator.state else {
@@ -867,7 +893,7 @@ final class DictationCoordinatorTests: XCTestCase {
     func testSuccessfulDictationPersistsInjectionMethod() async throws {
         audioService.mockSamples = Array(repeating: 0.1, count: 40_000)
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
 
         let saved = try await waitForTranscription()
@@ -881,7 +907,7 @@ final class DictationCoordinatorTests: XCTestCase {
         audioService.mockSamples = Array(repeating: 0.1, count: 40_000)
 
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
 
         let becameIdle = await waitUntil { self.coordinator.state == .idle }
@@ -897,7 +923,7 @@ final class DictationCoordinatorTests: XCTestCase {
         audioService.mockSamples = Array(repeating: 0.1, count: 40_000)
 
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
 
         let saved = try await waitForTranscription()
@@ -916,7 +942,7 @@ final class DictationCoordinatorTests: XCTestCase {
         audioService.mockSamples = Array(repeating: 0.1, count: 40_000)
 
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
 
         _ = try await waitForTranscription()
@@ -931,18 +957,18 @@ final class DictationCoordinatorTests: XCTestCase {
         injectionService.mockResult = .failedAllMethods
         audioService.mockSamples = Array(repeating: 0.1, count: 40_000)
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
 
         // Wait for processing to finish and the error state to land.
         var sawClipboardError = false
-        for _ in 0..<40 {
+        for _ in 0..<800 {
             if case .error(let message) = coordinator.state {
                 XCTAssertEqual(message, "Couldn't insert text. Press Cmd+V to paste it.")
                 sawClipboardError = true
                 break
             }
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            try? await Task.sleep(nanoseconds: 5_000_000)
         }
         XCTAssertTrue(sawClipboardError, "Total injection failure must surface an error, never a silent success")
 
@@ -1030,8 +1056,8 @@ final class DictationCoordinatorTests: XCTestCase {
         coordinator.handleHotkeyUp()
         XCTAssertTrue(coordinator.isHandsFreeRecording)
 
-        // Real time must pass the 0.5s minimum so the stop finalizes.
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        // The recording must pass the 0.5s minimum so the stop finalizes.
+        await record(for: 0.7)
 
         gestureNow.addTimeInterval(2.0)
         coordinator.handleHotkeyDown()
@@ -1055,11 +1081,11 @@ final class DictationCoordinatorTests: XCTestCase {
     @MainActor
     func testHotkeyEventsIgnoredWhileProcessing() async {
         settings.handsFreeModeEnabled = true
-        await transcriptionService.setTranscribeDelayNsForTest(1_500_000_000)
+        await transcriptionService.setTranscribeDelayNsForTest(100_000_000)
         audioService.mockSamples = Array(repeating: 0.1, count: 40_000)
 
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
         guard case .processing = coordinator.state else {
             return XCTFail("Expected processing state, got \(coordinator.state)")
@@ -1185,7 +1211,7 @@ final class DictationCoordinatorTests: XCTestCase {
         audioService.mockSamples = Array(repeating: 0.1, count: 40_000)
 
         coordinator.handleRightOptionTap()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.handleRightOptionTap()
 
         let becameIdle = await waitUntil { self.coordinator.state == .idle }
@@ -1211,14 +1237,9 @@ final class DictationCoordinatorTests: XCTestCase {
         }
         XCTAssertTrue(coordinator.isEditSession)
         XCTAssertTrue(coordinator.isHandsFreeRecording, "A tap records until the next tap")
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.handleRightCommandTap()
-        _ = await waitUntil(timeoutSeconds: 5) {
-            switch self.coordinator.state {
-            case .idle, .error: return true
-            default: return false
-            }
-        }
+        await waitForProcessing()
     }
 
     @MainActor
@@ -1310,11 +1331,11 @@ final class DictationCoordinatorTests: XCTestCase {
 
     @MainActor
     func testRightOptionTapIgnoredWhileProcessing() async {
-        await transcriptionService.setTranscribeDelayNsForTest(1_500_000_000)
+        await transcriptionService.setTranscribeDelayNsForTest(100_000_000)
         audioService.mockSamples = Array(repeating: 0.1, count: 40_000)
 
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
         guard case .processing = coordinator.state else {
             return XCTFail("Expected processing state, got \(coordinator.state)")
@@ -1355,6 +1376,7 @@ final class DictationCoordinatorTests: XCTestCase {
         coordinator.handleHotkeyUp()
         XCTAssertTrue(coordinator.isHandsFreeRecording)
 
+        recordingNow.addTimeInterval(1)
         let stopped = await waitUntil(timeoutSeconds: 4) {
             if case .recording = self.coordinator.state { return false }
             return true
@@ -1385,7 +1407,7 @@ final class DictationCoordinatorTests: XCTestCase {
         coordinator.handleHotkeyUp()
         XCTAssertTrue(coordinator.isHandsFreeRecording)
 
-        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        await record(for: 1.5, polls: 20)
         guard case .recording = coordinator.state else {
             return XCTFail("Speech resuming before the silence threshold must keep recording")
         }
@@ -1404,7 +1426,7 @@ final class DictationCoordinatorTests: XCTestCase {
         coordinator.handleHotkeyUp()
         XCTAssertTrue(coordinator.isHandsFreeRecording)
 
-        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        await record(for: 1.5, polls: 20)
         guard case .recording = coordinator.state else {
             return XCTFail("With silence auto-stop off, only tap/stop/cap end a hands-free recording")
         }
@@ -1420,7 +1442,7 @@ final class DictationCoordinatorTests: XCTestCase {
             Array(repeating: 0.1, count: 16_000) + Array(repeating: 0, count: 32_000)
 
         coordinator.startRecording() // hold, never promoted
-        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        await record(for: 1.5, polls: 20)
 
         guard case .recording = coordinator.state else {
             return XCTFail("Silence auto-stop must never apply to push-to-talk")
@@ -1453,7 +1475,7 @@ final class DictationCoordinatorTests: XCTestCase {
         coordinator.startHandsFreeRecording()
         XCTAssertTrue(coordinator.isHandsFreeRecording)
 
-        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        await record(for: 1.5, polls: 20)
         XCTAssertTrue(isStillRecording(), "A single loud frame must not arm the silence auto-stop")
 
         coordinator.stopRecording()
@@ -1472,6 +1494,7 @@ final class DictationCoordinatorTests: XCTestCase {
         coordinator.startHandsFreeRecording()
         XCTAssertTrue(coordinator.isHandsFreeRecording)
 
+        recordingNow.addTimeInterval(1)
         let stopped = await waitUntil(timeoutSeconds: 4) { !self.isStillRecording() }
         XCTAssertTrue(stopped, "Sustained speech followed by the silence window must auto-stop")
 
@@ -1496,6 +1519,7 @@ final class DictationCoordinatorTests: XCTestCase {
         coordinator.voiceDetector = MockVoiceDetector(speechSamples: 16_000)
 
         coordinator.startHandsFreeRecording()
+        recordingNow.addTimeInterval(1)
         let stopped = await waitUntil(timeoutSeconds: 4) { !self.isStillRecording() }
         XCTAssertTrue(stopped, "Silence after the voice must stop it, however loud the room")
 
@@ -1514,7 +1538,7 @@ final class DictationCoordinatorTests: XCTestCase {
         coordinator.voiceDetector = MockVoiceDetector(speechSamples: .max)
 
         coordinator.startHandsFreeRecording()
-        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        await record(for: 1.5, polls: 20)
         XCTAssertTrue(isStillRecording(), "A voice the detector hears keeps the recording open")
 
         coordinator.stopRecording()
@@ -1531,6 +1555,7 @@ final class DictationCoordinatorTests: XCTestCase {
         coordinator.voiceDetector = detector
 
         coordinator.startHandsFreeRecording()
+        recordingNow.addTimeInterval(1)
         let stopped = await waitUntil(timeoutSeconds: 4) { !self.isStillRecording() }
         XCTAssertTrue(stopped, "Loudness takes over when the detector fails")
         XCTAssertEqual(recordedEnds.first?.reason, .silenceAutoStop)
@@ -1547,7 +1572,7 @@ final class DictationCoordinatorTests: XCTestCase {
         audioService.mockSamples = silence(seconds: 8)
 
         coordinator.startHandsFreeRecording()
-        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        await record(for: 1.5, polls: 20)
 
         XCTAssertTrue(isStillRecording(), "Never stop before any speech has been heard")
         coordinator.stopRecording()
@@ -1560,7 +1585,7 @@ final class DictationCoordinatorTests: XCTestCase {
         audioService.mockSamples = speech(seconds: 1.0) + silence(seconds: 0.8) + speech(seconds: 0.4)
 
         coordinator.startHandsFreeRecording()
-        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        await record(for: 1.5, polls: 20)
 
         XCTAssertTrue(isStillRecording())
         coordinator.stopRecording()
@@ -1574,7 +1599,7 @@ final class DictationCoordinatorTests: XCTestCase {
         audioService.mockSamples = speech(seconds: 1.0) + silence(seconds: 3.0)
 
         coordinator.startHandsFreeRecording()
-        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        await record(for: 1.5, polls: 20)
         XCTAssertTrue(isStillRecording())
         coordinator.stopRecording()
         _ = await waitUntil { self.coordinator.state == .idle }
@@ -1582,6 +1607,7 @@ final class DictationCoordinatorTests: XCTestCase {
         // A pause past the window ends the session.
         audioService.mockSamples = speech(seconds: 1.0) + silence(seconds: 4.5)
         coordinator.startHandsFreeRecording()
+        recordingNow.addTimeInterval(1)
         let stopped = await waitUntil(timeoutSeconds: 4) { !self.isStillRecording() }
         XCTAssertTrue(stopped)
         XCTAssertEqual(recordedEnds.last?.reason, .silenceAutoStop)
@@ -1610,7 +1636,7 @@ final class DictationCoordinatorTests: XCTestCase {
         audioService.mockSamples = speech(seconds: 1.0) + silence(seconds: 2.0)
 
         coordinator.startHandsFreeRecording()
-        try? await Task.sleep(nanoseconds: 1_200_000_000)
+        await record(for: 1.2, polls: 20)
         coordinator.stopRecording()
 
         // Seeded once from the start, then never re-copied from the front.
@@ -1626,7 +1652,7 @@ final class DictationCoordinatorTests: XCTestCase {
         audioService.mockSamples = speech(seconds: 2.5)
 
         coordinator.handleHotkeyDown()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         gestureNow.addTimeInterval(1.0)
         coordinator.handleHotkeyUp()
 
@@ -1646,7 +1672,7 @@ final class DictationCoordinatorTests: XCTestCase {
         audioService.mockSamples = speech(seconds: 1.0) + silence(seconds: 6)
 
         coordinator.handleHotkeyDown()
-        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        await record(for: 1.5, polls: 20)
 
         XCTAssertTrue(isStillRecording())
         XCTAssertTrue(recordedEnds.isEmpty)
@@ -1666,7 +1692,7 @@ final class DictationCoordinatorTests: XCTestCase {
         gestureNow.addTimeInterval(0.1)
         coordinator.handleHotkeyUp()
         XCTAssertTrue(coordinator.isHandsFreeRecording)
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.handleHotkeyDown()
 
         XCTAssertEqual(recordedEnds.last?.reason, .hotkeyTapStop)
@@ -1680,7 +1706,7 @@ final class DictationCoordinatorTests: XCTestCase {
         audioService.mockSamples = speech(seconds: 2.5)
 
         coordinator.startHandsFreeRecording()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
 
         XCTAssertEqual(recordedEnds.last?.reason, .pillStop)
@@ -1691,9 +1717,11 @@ final class DictationCoordinatorTests: XCTestCase {
     func testCapTimerStopIsRecorded() async {
         settings.handsFreeSilenceStopEnabled = false
         coordinator.handsFreeMaxDurationOverride = 2
+        coordinator.timing.countdownTickNs = 50_000_000
         audioService.mockSamples = speech(seconds: 3)
 
         coordinator.startHandsFreeRecording()
+        recordingNow.addTimeInterval(2)
         let stopped = await waitUntil(timeoutSeconds: 5) { !self.isStillRecording() }
 
         XCTAssertTrue(stopped)
@@ -1725,7 +1753,7 @@ final class DictationCoordinatorTests: XCTestCase {
         audioService.captureRestartCount = 1
 
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 4_000_000_000)
+        await record(for: 4)
         coordinator.stopRecording()
 
         let noticeShown = await waitUntil {
@@ -1754,10 +1782,11 @@ final class DictationCoordinatorTests: XCTestCase {
 
     @MainActor
     func testDroppedAudioIsRecorded() async {
+        coordinator.timing.errorDismissNs = 100_000_000
         audioService.mockSamples = speech(seconds: 0.1)
 
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
 
         XCTAssertEqual(recordedEnds.last?.reason, .audioDropped)
@@ -1778,6 +1807,8 @@ final class DictationCoordinatorTests: XCTestCase {
         // No samples ever arrive and the recovery restart fails.
         audioService.mockSamples = []
         audioService.failStartCaptureFromCall = 2
+        coordinator.timing.audioHealthCheckNs = 50_000_000
+        coordinator.timing.audioRecoveryNs = 20_000_000
 
         coordinator.startRecording()
         let failed = await waitUntil(timeoutSeconds: 4) {
@@ -1823,6 +1854,7 @@ final class DictationCoordinatorTests: XCTestCase {
         settings.handsFreeModeEnabled = true
         settings.handsFreeSilenceStopEnabled = false
         coordinator.handsFreeMaxDurationOverride = 3
+        coordinator.timing.countdownTickNs = 100_000_000
         audioService.mockSamples = Array(repeating: 0.1, count: 40_000)
 
         coordinator.handleHotkeyDown()
@@ -1834,6 +1866,7 @@ final class DictationCoordinatorTests: XCTestCase {
             self.coordinator.countdownSeconds != nil
         }
         XCTAssertTrue(sawCountdown, "The hands-free cap reuses the countdown warning UX")
+        recordingNow.addTimeInterval(3)
 
         let stopped = await waitUntil(timeoutSeconds: 6) {
             if case .recording = self.coordinator.state { return false }
@@ -1865,11 +1898,12 @@ final class DictationCoordinatorTests: XCTestCase {
         settings.handsFreeModeEnabled = true
         settings.handsFreeSilenceStopEnabled = false
         settings.handsFreeMaxRecordingDuration = 3
+        coordinator.timing.countdownTickNs = 10_000_000
         audioService.mockSamples = speech(seconds: 5)
 
         coordinator.startHandsFreeRecording()
         XCTAssertTrue(coordinator.isHandsFreeRecording)
-        try? await Task.sleep(nanoseconds: 3_500_000_000)
+        await record(for: 3.5, polls: 20)
 
         XCTAssertTrue(coordinator.isHandsFreeRecording, "A tiny stored cap must not end the recording")
         XCTAssertNil(coordinator.countdownSeconds, "No countdown until the final 20s of the clamped cap")
@@ -1892,12 +1926,13 @@ final class DictationCoordinatorTests: XCTestCase {
             settings: settings,
             now: { [weak self] in self?.gestureNow ?? Date() }
         )
+        coordinator.timing = quickTiming()
         audioService.mockSamples = Array(repeating: 0.1, count: 40_000)
 
         let notified = XCTNSNotificationExpectation(name: .transcriptionHistorySaveDidFail)
 
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
 
         await fulfillment(of: [notified], timeout: 5)
@@ -1984,7 +2019,7 @@ final class DictationCoordinatorTests: XCTestCase {
         coordinator.handleEditHotkeyUp()
         XCTAssertTrue(coordinator.isHandsFreeRecording)
 
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
 
         let becameIdle = await waitUntil(timeoutSeconds: 5) { self.coordinator.state == .idle }
@@ -2014,7 +2049,7 @@ final class DictationCoordinatorTests: XCTestCase {
             if case .recording = self.coordinator.state { return true }
             return false
         }
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
 
         let errored = await waitUntil(timeoutSeconds: 5) {
@@ -2035,14 +2070,9 @@ final class DictationCoordinatorTests: XCTestCase {
         await transcriptionService.setMockResultForTest(words)
         audioService.mockSamples = Array(repeating: 0.1, count: 40_000)
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
-        _ = await waitUntil(timeoutSeconds: 5) {
-            switch self.coordinator.state {
-            case .idle, .error: return true
-            default: return false
-            }
-        }
+        await waitForProcessing()
     }
 
     @MainActor
@@ -2282,6 +2312,7 @@ final class DictationCoordinatorTests: XCTestCase {
 
     @MainActor
     func testANewDictationReplacesTheLastOneEvenIfItFailsToInsert() async {
+        coordinator.timing.errorDismissNs = 100_000_000
         await dictate("See you on Monday.")
         injectionService.mockResult = .failedAllMethods
         await dictate("Second message.")
@@ -2332,7 +2363,7 @@ final class DictationCoordinatorTests: XCTestCase {
         XCTAssertTrue(coordinator.isEditSession)
         XCTAssertEqual(selectionCapture.selectInsertedTexts, ["See you on Monday."])
 
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
         _ = await waitUntil(timeoutSeconds: 5) { self.coordinator.state == .idle }
 
@@ -2394,11 +2425,11 @@ final class DictationCoordinatorTests: XCTestCase {
     func testEditShortcutIgnoredWhileProcessing() async {
         settings.editCommandsEnabled = true
         selectionCapture.result = CapturedSelection(text: "some text", method: .axRead)
-        await transcriptionService.setTranscribeDelayNsForTest(1_500_000_000)
+        await transcriptionService.setTranscribeDelayNsForTest(100_000_000)
         audioService.mockSamples = Array(repeating: 0.1, count: 40_000)
 
         coordinator.startRecording()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         coordinator.stopRecording()
         guard case .processing = coordinator.state else {
             return XCTFail("Expected processing state, got \(coordinator.state)")
@@ -2464,7 +2495,7 @@ final class DictationCoordinatorTests: XCTestCase {
         coordinator.handleEditHotkeyUp()
         XCTAssertTrue(coordinator.isHandsFreeRecording)
 
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await record(for: 0.7)
         gestureNow.addTimeInterval(2.0)
         coordinator.handleEditHotkeyDown()
         if case .recording = coordinator.state {
@@ -2541,6 +2572,40 @@ final class DictationCoordinatorTests: XCTestCase {
 
     // MARK: - Helpers
 
+    /// The app's timing with a clock the test moves and quicker polling.
+    @MainActor
+    private func quickTiming() -> DictationCoordinator.Timing {
+        var timing = DictationCoordinator.Timing()
+        timing.recordingNow = { [weak self] in self?.recordingNow ?? Date() }
+        timing.backgroundDecodePollNs = 10_000_000
+        timing.silenceMonitorPollNs = 10_000_000
+        timing.historySaveRetryNs = 10_000_000
+        return timing
+    }
+
+    /// Makes the recording `seconds` longer, then waits until its polling
+    /// loops have looked at the audio `polls` more times. Counting polls
+    /// instead of sleeping means a busy machine can't cut the wait short.
+    @MainActor
+    private func record(for seconds: TimeInterval, polls: Int = 4) async {
+        recordingNow.addTimeInterval(seconds)
+        let target = audioService.pollCount + polls
+        let polled = await waitUntil(timeoutSeconds: 10) { self.audioService.pollCount >= target }
+        XCTAssertTrue(polled, "The recording's polling loops stopped")
+    }
+
+    /// Waits until a stopped recording was handled: inserted, or a message.
+    @MainActor
+    private func waitForProcessing() async {
+        let finished = await waitUntil(timeoutSeconds: 5) {
+            switch self.coordinator.state {
+            case .idle, .error: return true
+            default: return false
+            }
+        }
+        XCTAssertTrue(finished, "Still processing")
+    }
+
     /// Polls `condition` on the main actor until it holds or the timeout passes.
     @MainActor
     private func waitUntil(
@@ -2550,7 +2615,7 @@ final class DictationCoordinatorTests: XCTestCase {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
             if condition() { return true }
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            try? await Task.sleep(nanoseconds: 5_000_000)
         }
         return condition()
     }
@@ -2565,7 +2630,7 @@ final class DictationCoordinatorTests: XCTestCase {
             if let record = try databaseManager.fetchRecent(limit: 1).first {
                 return record
             }
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            try? await Task.sleep(nanoseconds: 5_000_000)
         }
         XCTFail("Transcription was not persisted within \(timeoutSeconds)s")
         throw PersistenceTimeout()

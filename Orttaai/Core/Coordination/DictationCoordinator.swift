@@ -111,7 +111,7 @@ final class DictationCoordinator {
     private let historyStore: any TranscriptionHistoryStoring
     private let settings: AppSettings
     /// Injectable clock for the tap/hold gesture logic so disambiguation is
-    /// deterministic under test. Recording timing itself still uses `Date()`.
+    /// deterministic under test. Recording timing uses `timing.recordingNow`.
     private let now: () -> Date
     private var hotkeyGesture = HotkeyGestureInterpreter()
     /// Which message's auto-dismiss timer may still clear the error state.
@@ -149,10 +149,27 @@ final class DictationCoordinator {
         max(0, maxDuration - Self.countdownWarningWindowSeconds)
     }
     private let minDuration: TimeInterval = 0.5
-    /// Silent ASR polling only. It prepares committed clips and a speculative
-    /// tail while recording, but never routes text to the destination app.
-    private let backgroundDecodePollIntervalNs: UInt64 = 250_000_000
-    private let silenceMonitorPollIntervalNs: UInt64 = 250_000_000
+
+    /// The clock and waits of a recording session. The app always uses these
+    /// defaults; tests replace them so they don't sit through real recordings.
+    struct Timing {
+        /// What a recording's length is measured with.
+        var recordingNow: () -> Date = Date.init
+        /// Silent ASR polling only. It prepares committed clips and a
+        /// speculative tail while recording, but never routes text to the
+        /// destination app.
+        var backgroundDecodePollNs: UInt64 = 250_000_000
+        var silenceMonitorPollNs: UInt64 = 250_000_000
+        var countdownTickNs: UInt64 = 1_000_000_000
+        /// How long the audio engine gets to start producing samples.
+        var audioHealthCheckNs: UInt64 = 800_000_000
+        /// A pause for Core Audio to stabilize before capture restarts.
+        var audioRecoveryNs: UInt64 = 500_000_000
+        var errorDismissNs: UInt64 = 2_000_000_000
+        var historySaveRetryNs: UInt64 = 250_000_000
+    }
+    @ObservationIgnored var timing = Timing()
+
     nonisolated private static let captureSampleRate = 16_000
     nonisolated private static let minimumCaptureCoverage = 0.90
 
@@ -204,7 +221,6 @@ final class DictationCoordinator {
 
     /// History persistence policy: bounded retries, then a loud failure.
     static let historySaveAttempts = 3
-    static let historySaveRetryDelayNs: UInt64 = 250_000_000 // 250ms
 
     init(
         audioService: any AudioCapturing,
@@ -245,7 +261,7 @@ final class DictationCoordinator {
 
     var recordingElapsedSeconds: Int? {
         guard case .recording(let startTime) = state else { return nil }
-        return max(0, Int(Date().timeIntervalSince(startTime)))
+        return max(0, Int(timing.recordingNow().timeIntervalSince(startTime)))
     }
 
     /// True only while a hands-free recording is in progress.
@@ -630,7 +646,7 @@ final class DictationCoordinator {
             injectionService.prepareClipboardSnapshot()
             recordingInputDeviceName = audioService.activeInputDeviceName
             recordingInputTransport = audioService.activeInputTransport
-            state = .recording(startTime: Date())
+            state = .recording(startTime: timing.recordingNow())
             startCapTimer()
             startBackgroundDecodeLoop()
             // A polish model that went idle loads while the user talks.
@@ -692,7 +708,7 @@ final class DictationCoordinator {
         recordingMode = .handsFree
         capTimerTask?.cancel()
         countdownSeconds = nil
-        startCapTimer(alreadyElapsed: Date().timeIntervalSince(startTime))
+        startCapTimer(alreadyElapsed: timing.recordingNow().timeIntervalSince(startTime))
         // Seed the accounting once from the recording so far; the polling loop
         // then scans only what was recorded since the previous poll.
         advanceAutoStopAccounting()
@@ -718,7 +734,7 @@ final class DictationCoordinator {
 
         // Stop capture
         let samples = audioService.stopCapture()
-        let duration = Date().timeIntervalSince(startTime)
+        let duration = timing.recordingNow().timeIntervalSince(startTime)
         // Account for whatever the polling loop had not yet scanned (all of
         // it for push-to-talk) so the end trace reflects the whole recording.
         autoStopPolicy.advance(
@@ -1264,10 +1280,11 @@ final class DictationCoordinator {
         injectionMethod: InjectionMethod
     ) {
         let historyStore = self.historyStore
+        let retryNs = timing.historySaveRetryNs
         Task.detached(priority: .utility) {
             let failure = await BoundedRetry.run(
                 attempts: Self.historySaveAttempts,
-                delayNs: Self.historySaveRetryDelayNs
+                delayNs: retryNs
             ) {
                 try historyStore.saveEditCommandEntry(
                     text: text,
@@ -1323,7 +1340,7 @@ final class DictationCoordinator {
             } catch {
                 lastError = error
                 if attempt < Self.historySaveAttempts {
-                    try? await Task.sleep(nanoseconds: Self.historySaveRetryDelayNs)
+                    try? await Task.sleep(nanoseconds: timing.historySaveRetryNs)
                 }
             }
         }
@@ -1354,7 +1371,7 @@ final class DictationCoordinator {
             } catch {
                 lastError = error
                 if attempt < Self.historySaveAttempts {
-                    try? await Task.sleep(nanoseconds: Self.historySaveRetryDelayNs)
+                    try? await Task.sleep(nanoseconds: timing.historySaveRetryNs)
                 }
             }
         }
@@ -1445,7 +1462,7 @@ final class DictationCoordinator {
             for i in stride(from: remainingSeconds, through: 1, by: -1) {
                 guard !Task.isCancelled else { return }
                 self.countdownSeconds = i
-                try? await Task.sleep(nanoseconds: 1_000_000_000) // 1 second
+                try? await Task.sleep(nanoseconds: self.timing.countdownTickNs)
             }
 
             guard !Task.isCancelled else { return }
@@ -1504,7 +1521,7 @@ final class DictationCoordinator {
                         : self.audioService.currentSamplesSnapshot(from: start)
                     await self.transcriptionService.processLiveAudio(audio, startingAt: start)
                 }
-                try? await Task.sleep(nanoseconds: self.backgroundDecodePollIntervalNs)
+                try? await Task.sleep(nanoseconds: self.timing.backgroundDecodePollNs)
             }
         }
     }
@@ -1543,7 +1560,7 @@ final class DictationCoordinator {
                     await self.listenForVoice(with: detector, session: session)
                 }
                 self.evaluateHandsFreeAutoStopIfNeeded()
-                try? await Task.sleep(nanoseconds: self.silenceMonitorPollIntervalNs)
+                try? await Task.sleep(nanoseconds: self.timing.silenceMonitorPollNs)
             }
         }
     }
@@ -1586,7 +1603,7 @@ final class DictationCoordinator {
         guard let silenceStop = settings.effectiveHandsFreeSilenceStopSeconds else { return }
         advanceAutoStopAccounting()
 
-        let duration = Date().timeIntervalSince(startTime)
+        let duration = timing.recordingNow().timeIntervalSince(startTime)
         guard autoStopPolicy.shouldStop(
             silenceWindow: silenceStop,
             recordingDuration: duration,
@@ -1604,21 +1621,19 @@ final class DictationCoordinator {
     /// silently goes stale), tears down the capture and retries once.
     private func startAudioHealthMonitor() {
         audioHealthTask?.cancel()
-        audioHealthTask = Task { @MainActor [weak self] in
-            // Allow time for the audio engine to start producing samples.
-            try? await Task.sleep(nanoseconds: 800_000_000) // 800ms
+        audioHealthTask = Task { @MainActor [weak self, healthCheckNs = timing.audioHealthCheckNs] in
+            try? await Task.sleep(nanoseconds: healthCheckNs)
 
             guard let self, case .recording(let startTime) = self.state else { return }
 
             let snapshot = self.audioService.currentSamplesSnapshot(maxSamples: 1)
             if snapshot.isEmpty {
-                Logger.dictation.warning("Audio health check failed; no samples after 800ms, attempting recovery")
+                Logger.dictation.warning("Audio health check failed; no samples after \(healthCheckNs / 1_000_000)ms, attempting recovery")
 
                 // Tear down the stale capture session.
                 _ = self.audioService.stopCapture()
 
-                // Brief delay for Core Audio to stabilize.
-                try? await Task.sleep(nanoseconds: 500_000_000) // 500ms
+                try? await Task.sleep(nanoseconds: self.timing.audioRecoveryNs)
 
                 // User may have stopped recording in the meantime.
                 guard case .recording = self.state else { return }
@@ -1630,7 +1645,7 @@ final class DictationCoordinator {
                     Logger.dictation.info("Audio capture recovered after health check")
                 } catch {
                     Logger.dictation.error("Audio recovery failed: \(error.localizedDescription)")
-                    self.recordRecordingEnd(.captureFailed, duration: Date().timeIntervalSince(startTime))
+                    self.recordRecordingEnd(.captureFailed, duration: self.timing.recordingNow().timeIntervalSince(startTime))
                     self.capTimerTask?.cancel()
                     self.capTimerTask = nil
                     self.countdownSeconds = nil
@@ -1741,8 +1756,8 @@ final class DictationCoordinator {
     private func autoDismissError() {
         errorDismissGeneration &+= 1
         let generation = errorDismissGeneration
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 2_000_000_000) // 2 seconds
+        Task { @MainActor [weak self, dismissNs = timing.errorDismissNs] in
+            try? await Task.sleep(nanoseconds: dismissNs)
             // Only this message's own timer clears it: a press may have
             // dismissed it and a newer session shown another.
             guard let self = self, case .error = self.state,
