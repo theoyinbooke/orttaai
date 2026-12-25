@@ -2,6 +2,7 @@
 // Orttaai
 
 import SwiftUI
+import OrttaaiSyncCore
 import Charts
 import GRDB
 import os
@@ -280,7 +281,7 @@ nonisolated struct AnalyticsDashboardSnapshot: Sendable {
 
     private mutating func computeExtendedMetrics(from records: [Transcription], range: AnalyticsTimeRange) {
         totalSessions = records.count
-        totalWords = records.reduce(0) { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }
+        totalWords = records.reduce(0) { $0 + WordCount.of($1.text) }
         let totalRecordingMs = records.reduce(0) { $0 + max(0, $1.recordingDurationMs) }
         totalRecordingMinutes = Int((Double(totalRecordingMs) / 60_000).rounded())
         averageWPM = calculateWPM(words: totalWords, recordingMs: totalRecordingMs)
@@ -361,7 +362,7 @@ nonisolated struct AnalyticsDashboardSnapshot: Sendable {
             // Phone dictations have no app (iOS doesn't tell a keyboard):
             // they count as "Orttakey on iPhone".
             let appName = record.displayAppName ?? "Unknown"
-            appWords[appName, default: 0] += record.text.split(whereSeparator: \.isWhitespace).count
+            appWords[appName, default: 0] += WordCount.of(record.text)
         }
         wordsByApp = appWords
             .map { AppWordCount(name: $0.key, words: $0.value) }
@@ -399,7 +400,7 @@ nonisolated struct AnalyticsDashboardSnapshot: Sendable {
 
         for record in records {
             let day = calendar.startOfDay(for: record.createdAt)
-            let wordCount = record.text.split(whereSeparator: \.isWhitespace).count
+            let wordCount = WordCount.of(record.text)
             var aggregate = aggregatesByDay[day, default: (0, 0, 0)]
             aggregate.words += wordCount
             aggregate.sessions += 1

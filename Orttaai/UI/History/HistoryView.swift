@@ -5,6 +5,7 @@ import SwiftUI
 import GRDB
 import os
 import AppKit
+import OrttaaiSyncCore
 
 struct HistoryView: View {
     @State private var entries: [HistoryTableEntry] = []
@@ -585,7 +586,7 @@ struct HistoryView: View {
                 appName: appName,
                 fullText: normalizedText,
                 previewText: previewText,
-                wordCount: normalizedText.split(whereSeparator: \.isWhitespace).count,
+                wordCount: WordCount.of(normalizedText),
                 recordingMs: max(0, record.recordingDurationMs),
                 processingMs: max(0, record.processingDurationMs),
                 modelId: modelId,

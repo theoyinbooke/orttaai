@@ -2,6 +2,7 @@
 // Orttaai
 
 import Foundation
+import OrttaaiSyncCore
 
 /// What the milestone engine needs from one dictation: counts and times,
 /// never the text itself.
@@ -20,7 +21,7 @@ nonisolated struct MilestoneDictation: Sendable, Equatable {
 
     /// Whitespace-separated words, the same count the dashboard shows.
     static func wordCount(of text: String) -> Int {
-        text.split(whereSeparator: \.isWhitespace).count
+        WordCount.of(text)
     }
 }
 

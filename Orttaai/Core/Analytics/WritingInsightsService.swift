@@ -51,7 +51,7 @@ final class HeuristicWritingInsightAnalyzer: WritingInsightAnalyzing {
         guard !transcriptions.isEmpty else { return nil }
 
         let totalWords = transcriptions.reduce(0) { partial, record in
-            partial + record.text.split(whereSeparator: \.isWhitespace).count
+            partial + WordCount.of(record.text)
         }
         let totalDurationMs = transcriptions.reduce(0) { partial, record in
             partial + max(0, record.recordingDurationMs)

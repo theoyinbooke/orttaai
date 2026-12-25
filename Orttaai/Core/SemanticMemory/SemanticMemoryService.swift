@@ -4,6 +4,7 @@
 import Accelerate
 import CryptoKit
 import Foundation
+import OrttaaiSyncCore
 import os
 
 struct SemanticIndexRunResult: Sendable {
@@ -346,7 +347,7 @@ final class SemanticMemoryService: SemanticMemoryServiceProviding {
                 .map { record in
                     InsightPatternEngine.ActivitySample(
                         createdAt: record.createdAt,
-                        wordCount: record.text.split(whereSeparator: \.isWhitespace).count,
+                        wordCount: WordCount.of(record.text),
                         recordingMs: record.recordingDurationMs,
                         appName: record.targetAppName
                     )
