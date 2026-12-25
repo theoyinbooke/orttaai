@@ -48,8 +48,10 @@ nonisolated final class MacSyncStore: SyncStore, @unchecked Sendable {
         }
     }
 
+    /// A read, so building the summary (it goes through every dictation)
+    /// never holds up saving one.
     func outgoingRecord(for id: SyncRecordID) throws -> OutgoingRecord? {
-        try dbQueue.write { db in
+        try dbQueue.read { db in
             guard try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE recordName = ?)", arguments: [id.recordName]) == true else { return nil }
             return try currentRecord(for: id, in: db)
         }
@@ -658,16 +660,15 @@ nonisolated final class MacSyncStore: SyncStore, @unchecked Sendable {
             WHERE sourceDeviceID = ? AND (entryKind IS NULL OR entryKind <> 'edit')
             """, arguments: [sourceDeviceID])
         while let row = try rows.next() {
-            Self.add(row, to: &totals)
+            Self.add(row, words: WordCount.of(row["text"]), to: &totals)
         }
         return totals
     }
 
-    private static func add(_ row: Row, to totals: inout DeviceTotals) {
-        let text: String = row["text"]
+    private static func add(_ row: Row, words: Int, to totals: inout DeviceTotals) {
         let createdAt: Date = row["createdAt"]
         totals.dictations += 1
-        totals.words += WordCount.of(text)
+        totals.words += words
         totals.recordingMs += row["recordingDurationMs"] as Int? ?? 0
         totals.firstAt = min(totals.firstAt ?? createdAt, createdAt)
         totals.lastAt = max(totals.lastAt ?? createdAt, createdAt)
@@ -692,16 +693,17 @@ nonisolated final class MacSyncStore: SyncStore, @unchecked Sendable {
             WHERE entryKind IS NULL OR entryKind <> 'edit'
             """)
         while let row = try rows.next() {
-            Self.add(row, to: &all)
+            let words = WordCount.of(row["text"])
+            Self.add(row, words: words, to: &all)
             let device = row["sourceDeviceID"] as String? ?? "unknown"
-            Self.add(row, to: &perDevice[device, default: DeviceTotals()])
+            Self.add(row, words: words, to: &perDevice[device, default: DeviceTotals()])
             if let app = row["targetAppName"] as String?, !app.isEmpty { apps[AppNames.display(app), default: 0] += 1 }
             let createdAt: Date = row["createdAt"]
             if createdAt >= firstDay {
                 let day = dayFormatter.string(from: createdAt)
                 var count = days[day] ?? DayCount(day: day, dictations: 0, words: 0)
                 count.dictations += 1
-                count.words += WordCount.of(row["text"])
+                count.words += words
                 days[day] = count
             }
         }
