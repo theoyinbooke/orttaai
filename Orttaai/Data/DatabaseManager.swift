@@ -1615,79 +1615,90 @@ final class DatabaseManager {
         }
     }
 
-    func upsertSemanticChunks(for transcription: Transcription, drafts: [SemanticChunkDraft]) throws -> [SemanticChunk] {
-        guard let transcriptionID = transcription.id else { return [] }
-        return try dbQueue.write { db in
-            let existingRows = try SemanticChunk
-                .filter(Column("transcriptionID") == transcriptionID)
-                .fetchAll(db)
-            let draftIndexes = Set(drafts.map(\.chunkIndex))
-            let staleChunkIDs = existingRows
-                .filter { !draftIndexes.contains($0.chunkIndex) }
-                .compactMap(\.id)
-            if !staleChunkIDs.isEmpty {
-                try db.execute(
-                    sql: "DELETE FROM semantic_embedding WHERE chunkID IN \(staleChunkIDs.sqlInList)",
-                    arguments: StatementArguments(staleChunkIDs)
-                )
-                try db.execute(
-                    sql: "DELETE FROM semantic_signal WHERE chunkID IN \(staleChunkIDs.sqlInList)",
-                    arguments: StatementArguments(staleChunkIDs)
-                )
-                try db.execute(
-                    sql: "DELETE FROM semantic_chunk WHERE id IN \(staleChunkIDs.sqlInList)",
-                    arguments: StatementArguments(staleChunkIDs)
-                )
-            }
-
-            var chunks: [SemanticChunk] = []
-            for draft in drafts {
-                let now = Date()
-                if var existing = existingRows.first(where: { $0.chunkIndex == draft.chunkIndex }) {
-                    let textChanged = existing.textHash != draft.textHash
-                    existing.text = draft.text
-                    existing.textHash = draft.textHash
-                    existing.sourceCreatedAt = draft.sourceCreatedAt
-                    existing.targetAppName = draft.targetAppName
-                    existing.targetAppBundleID = draft.targetAppBundleID
-                    existing.wordCount = draft.wordCount
-                    existing.updatedAt = now
-                    try existing.update(db)
-                    if textChanged, let chunkID = existing.id {
-                        // Signals came from the old words too.
-                        try db.execute(
-                            sql: "DELETE FROM semantic_embedding WHERE chunkID = ?",
-                            arguments: [chunkID]
-                        )
-                        try db.execute(
-                            sql: "DELETE FROM semantic_signal WHERE chunkID = ?",
-                            arguments: [chunkID]
-                        )
-                    }
-                    chunks.append(existing)
-                } else {
-                    var chunk = SemanticChunk(
-                        transcriptionID: draft.transcriptionID,
-                        chunkIndex: draft.chunkIndex,
-                        text: draft.text,
-                        textHash: draft.textHash,
-                        sourceCreatedAt: draft.sourceCreatedAt,
-                        targetAppName: draft.targetAppName,
-                        targetAppBundleID: draft.targetAppBundleID,
-                        wordCount: draft.wordCount,
-                        createdAt: now,
-                        updatedAt: now
-                    )
-                    try chunk.insert(db)
-                    if chunk.id == nil {
-                        chunk.id = db.lastInsertedRowID
-                    }
-                    chunks.append(chunk)
-                }
-            }
-
-            return chunks.sorted { $0.chunkIndex < $1.chunkIndex }
+    /// Saves the chunks of many dictations in one transaction and returns them
+    /// all. A chunk that's already stored as drafted isn't written again.
+    func upsertSemanticChunks(_ sources: [(transcription: Transcription, drafts: [SemanticChunkDraft])]) throws -> [SemanticChunk] {
+        try dbQueue.write { db in
+            try sources.flatMap { try Self.upsertSemanticChunks(for: $0.transcription, drafts: $0.drafts, in: db) }
         }
+    }
+
+    private static func upsertSemanticChunks(for transcription: Transcription, drafts: [SemanticChunkDraft], in db: Database) throws -> [SemanticChunk] {
+        guard let transcriptionID = transcription.id else { return [] }
+        let existingRows = try SemanticChunk
+            .filter(Column("transcriptionID") == transcriptionID)
+            .fetchAll(db)
+        let draftIndexes = Set(drafts.map(\.chunkIndex))
+        let staleChunkIDs = existingRows
+            .filter { !draftIndexes.contains($0.chunkIndex) }
+            .compactMap(\.id)
+        if !staleChunkIDs.isEmpty {
+            try db.execute(
+                sql: "DELETE FROM semantic_embedding WHERE chunkID IN \(staleChunkIDs.sqlInList)",
+                arguments: StatementArguments(staleChunkIDs)
+            )
+            try db.execute(
+                sql: "DELETE FROM semantic_signal WHERE chunkID IN \(staleChunkIDs.sqlInList)",
+                arguments: StatementArguments(staleChunkIDs)
+            )
+            try db.execute(
+                sql: "DELETE FROM semantic_chunk WHERE id IN \(staleChunkIDs.sqlInList)",
+                arguments: StatementArguments(staleChunkIDs)
+            )
+        }
+
+        var chunks: [SemanticChunk] = []
+        for draft in drafts {
+            let now = Date()
+            if let stored = existingRows.first(where: { $0.chunkIndex == draft.chunkIndex }) {
+                var existing = stored
+                let textChanged = existing.textHash != draft.textHash
+                existing.text = draft.text
+                existing.textHash = draft.textHash
+                existing.sourceCreatedAt = draft.sourceCreatedAt
+                existing.targetAppName = draft.targetAppName
+                existing.targetAppBundleID = draft.targetAppBundleID
+                existing.wordCount = draft.wordCount
+                guard try !existing.databaseEquals(stored) else {
+                    chunks.append(stored)
+                    continue
+                }
+                existing.updatedAt = now
+                try existing.update(db)
+                if textChanged, let chunkID = existing.id {
+                    // Signals came from the old words too.
+                    try db.execute(
+                        sql: "DELETE FROM semantic_embedding WHERE chunkID = ?",
+                        arguments: [chunkID]
+                    )
+                    try db.execute(
+                        sql: "DELETE FROM semantic_signal WHERE chunkID = ?",
+                        arguments: [chunkID]
+                    )
+                }
+                chunks.append(existing)
+            } else {
+                var chunk = SemanticChunk(
+                    transcriptionID: draft.transcriptionID,
+                    chunkIndex: draft.chunkIndex,
+                    text: draft.text,
+                    textHash: draft.textHash,
+                    sourceCreatedAt: draft.sourceCreatedAt,
+                    targetAppName: draft.targetAppName,
+                    targetAppBundleID: draft.targetAppBundleID,
+                    wordCount: draft.wordCount,
+                    createdAt: now,
+                    updatedAt: now
+                )
+                try chunk.insert(db)
+                if chunk.id == nil {
+                    chunk.id = db.lastInsertedRowID
+                }
+                chunks.append(chunk)
+            }
+        }
+
+        return chunks.sorted { $0.chunkIndex < $1.chunkIndex }
     }
 
     func saveSemanticEmbedding(

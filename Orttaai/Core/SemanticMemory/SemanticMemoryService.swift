@@ -496,14 +496,9 @@ final class SemanticMemoryService: SemanticMemoryServiceProviding {
             let initialProvider = makePrimaryProvider()
             var provider: any SemanticEmbeddingProviding = initialProvider
             var usedFallback = false
-            var allChunks: [SemanticChunk] = []
-
-            for record in transcriptions {
-                guard record.id != nil else { continue }
-                let drafts = makeChunks(from: record)
-                let chunks = try databaseManager.upsertSemanticChunks(for: record, drafts: drafts)
-                allChunks.append(contentsOf: chunks)
-            }
+            let allChunks = try databaseManager.upsertSemanticChunks(
+                transcriptions.map { ($0, makeChunks(from: $0)) }
+            )
 
             try extractSignalsForNewChunks(allChunks, databaseManager: databaseManager)
 

@@ -84,6 +84,48 @@ final class SemanticMemoryServiceTests: XCTestCase {
         XCTAssertTrue(graph.nodes.contains { $0.kind == "entity" && $0.title == "Project Atlas" })
     }
 
+    /// Every chat question indexes again first, so a run with nothing new
+    /// must leave the stored chunks alone, and one with a change must not.
+    func testIndexingAgainOnlyWritesWhatChanged() async throws {
+        try seedTranscription(text: "Project Atlas onboarding needs a customer research plan.", appName: "Cursor")
+        try seedTranscription(text: "Pricing work connects to support follow ups.", appName: "Slack")
+        let service = makeService()
+        _ = await service.indexPendingTranscriptions(limit: 50)
+        let first = try storedChunks()
+        XCTAssertEqual(first.count, 2)
+
+        let changesBefore = try totalChanges()
+        let again = await service.indexPendingTranscriptions(limit: 50)
+        XCTAssertNil(again.errorMessage)
+        XCTAssertEqual(again.chunkCount, 2)
+        XCTAssertEqual(again.embeddedCount, 0)
+        XCTAssertEqual(try totalChanges(), changesBefore, "nothing changed, so nothing is written")
+
+        // New words replace the chunk and its embedding; the other stays.
+        try changeText(containing: "Pricing", to: "Pricing now belongs to the partner team.")
+        let changed = await service.indexPendingTranscriptions(limit: 50)
+        XCTAssertEqual(changed.embeddedCount, 1)
+        let second = try storedChunks()
+        XCTAssertEqual(second.count, 2)
+        XCTAssertTrue(second.contains { $0.text.contains("partner team") })
+        XCTAssertEqual(
+            second.first { $0.text.contains("Atlas") }?.updatedAt,
+            first.first { $0.text.contains("Atlas") }?.updatedAt
+        )
+    }
+
+    private func storedChunks() throws -> [SemanticChunk] {
+        try db.dbQueue.read { try SemanticChunk.fetchAll($0) }
+    }
+
+    private func totalChanges() throws -> Int {
+        try db.dbQueue.read { $0.totalChangesCount }
+    }
+
+    private func changeText(containing old: String, to new: String) throws {
+        try db.dbQueue.write { try $0.execute(sql: "UPDATE transcription SET text = ? WHERE text LIKE ?", arguments: [new, "%\(old)%"]) }
+    }
+
     func testRetrieveContextRanksRelatedTranscript() async throws {
         try seedTranscription(
             text: "Project Atlas onboarding needs a customer research plan and migration notes.",
