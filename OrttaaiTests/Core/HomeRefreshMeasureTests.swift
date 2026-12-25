@@ -56,7 +56,7 @@ final class HomeRefreshMeasureTests: XCTestCase {
             try await measure("round \(round), new dictation", viewModel, until: { viewModel.payload.today.sessions == sessionsToday + 1 }) {
                 // As DictationCoordinator does: save the text, type it, then
                 // note the delivery on the saved row.
-                newID = try db.saveTranscriptionEntry(text: "one two three four five", appName: "Measure", bundleID: nil, recordingMs: 2_000, processingMs: 300, modelId: "measure", audioDevice: nil, rawText: nil, latency: Self.noLatency, injectionMethod: nil)
+                newID = try db.saveTranscriptionEntry(text: "one two three four five", appName: "Measure", bundleID: nil, recordingMs: 2_000, processingMs: 300, modelId: "measure", audioDevice: nil, rawText: nil, latency: Self.noLatency, injectionMethod: nil, finishing: nil)
                 let pauseStarted = ContinuousClock.now
                 try await Task.sleep(for: .milliseconds(120))
                 pauseOverrun = pauseStarted.duration(to: .now) - .milliseconds(120)

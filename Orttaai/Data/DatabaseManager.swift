@@ -788,6 +788,22 @@ final class DatabaseManager {
             )
         }
 
+        migrator.registerMigration("v27_unfinished_dictation") { db in
+            // What was heard, from just before Polish until the dictation is
+            // in History. A row left here at launch belongs to a dictation
+            // the app never got to finish. Local to this Mac; never synced.
+            try db.create(table: "unfinished_dictation") { t in
+                t.autoIncrementedPrimaryKey("id")
+                t.column("createdAt", .datetime).notNull()
+                t.column("transcript", .text).notNull()
+                t.column("targetAppName", .text)
+                t.column("targetAppBundleID", .text)
+                t.column("recordingDurationMs", .integer).notNull()
+                t.column("modelId", .text).notNull()
+                t.column("audioDevice", .text)
+            }
+        }
+
         return migrator
     }
 
@@ -1014,7 +1030,8 @@ final class DatabaseManager {
         entryKind: String? = nil,
         editInstruction: String? = nil,
         createdAt: Date = Date(),
-        sourceDeviceID: String = DeviceIdentity.currentID
+        sourceDeviceID: String = DeviceIdentity.currentID,
+        finishing unfinishedID: Int64? = nil
     ) throws -> Int64 {
         let rowID = try dbQueue.write { db -> Int64 in
             let record = Transcription(
@@ -1050,10 +1067,80 @@ final class DatabaseManager {
                 id: id,
                 modifiedAt: createdAt
             )
+            // In the same transaction, so a dictation is always in exactly
+            // one of the two tables, whenever the app stops.
+            if let unfinishedID {
+                try Self.deleteUnfinishedDictation(id: unfinishedID, in: db)
+            }
             return id
         }
         requestCloudSyncIfEnabled()
         return rowID
+    }
+
+    // MARK: - Unfinished dictations
+
+    /// Keeps what was heard before Polish runs, so a crash, a hang or a quit
+    /// during Polish can't lose it. Pass the ID to `saveTranscription`, which
+    /// swaps this row for the finished one.
+    func saveUnfinishedDictation(
+        transcript: String,
+        appName: String?,
+        bundleID: String?,
+        recordingMs: Int,
+        modelId: String,
+        audioDevice: String?,
+        createdAt: Date = Date()
+    ) throws -> Int64 {
+        try dbQueue.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO unfinished_dictation
+                    (createdAt, transcript, targetAppName, targetAppBundleID, recordingDurationMs, modelId, audioDevice)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                arguments: [createdAt, transcript, appName, bundleID, recordingMs, modelId, audioDevice]
+            )
+            return db.lastInsertedRowID
+        }
+    }
+
+    /// Forgets an unfinished dictation whose words ended up elsewhere (an
+    /// instruction whose edit was applied).
+    func discardUnfinishedDictation(id: Int64) throws {
+        try dbQueue.write { db in
+            try Self.deleteUnfinishedDictation(id: id, in: db)
+        }
+    }
+
+    /// Moves dictations the last run never finished into History, as they
+    /// were heard and at the time they were said. Call at launch, before
+    /// dictation can start: a row belonging to a dictation in progress looks
+    /// just the same. Returns how many were recovered.
+    @discardableResult
+    func recoverUnfinishedDictations() throws -> Int {
+        let rows = try dbQueue.read { db in
+            try Row.fetchAll(db, sql: "SELECT * FROM unfinished_dictation ORDER BY id")
+        }
+        for row in rows {
+            let transcript: String = row["transcript"]
+            try saveTranscription(
+                text: transcript.trimmingCharacters(in: .whitespacesAndNewlines),
+                appName: row["targetAppName"],
+                bundleID: row["targetAppBundleID"],
+                recordingMs: row["recordingDurationMs"],
+                processingMs: 0,
+                modelId: row["modelId"],
+                audioDevice: row["audioDevice"],
+                createdAt: row["createdAt"],
+                finishing: row["id"]
+            )
+        }
+        return rows.count
+    }
+
+    nonisolated private static func deleteUnfinishedDictation(id: Int64, in db: Database) throws {
+        try db.execute(sql: "DELETE FROM unfinished_dictation WHERE id = ?", arguments: [id])
     }
 
     func completeTranscriptionDelivery(
@@ -1163,6 +1250,7 @@ final class DatabaseManager {
             try Self.recordTombstones(in: db, table: .transcription)
             try Self.deleteAllSemanticMemory(in: db)
             try Transcription.deleteAll(db)
+            try db.execute(sql: "DELETE FROM unfinished_dictation")
         }
         requestCloudSyncIfEnabled()
         Logger.database.info("All transcriptions deleted")
@@ -1178,6 +1266,7 @@ final class DatabaseManager {
             try Self.recordTombstones(in: db, table: .writingInsightSnapshot)
             try Self.deleteAllSemanticMemory(in: db)
             try Transcription.deleteAll(db)
+            try db.execute(sql: "DELETE FROM unfinished_dictation")
             try db.execute(sql: "DELETE FROM dictionary_entry")
             try db.execute(sql: "DELETE FROM snippet_entry")
             try db.execute(sql: "DELETE FROM learning_suggestion")
@@ -3430,6 +3519,18 @@ nonisolated private extension Array where Element == Int64 {
 /// bounded-retry failure path (and its user-visible breadcrumb) can be
 /// exercised in tests without a real database.
 protocol TranscriptionHistoryStoring: AnyObject {
+    /// Keeps the transcript before Polish; see `DatabaseManager`.
+    func saveUnfinishedDictation(
+        transcript: String,
+        appName: String?,
+        bundleID: String?,
+        recordingMs: Int,
+        modelId: String,
+        audioDevice: String?,
+        createdAt: Date
+    ) throws -> Int64
+    func discardUnfinishedDictation(id: Int64) throws
+    /// `unfinishedID` is the kept transcript this entry replaces.
     func saveTranscriptionEntry(
         text: String,
         appName: String?,
@@ -3440,7 +3541,8 @@ protocol TranscriptionHistoryStoring: AnyObject {
         audioDevice: String?,
         rawText: String?,
         latency: DictationLatencyTelemetry,
-        injectionMethod: String?
+        injectionMethod: String?,
+        finishing unfinishedID: Int64?
     ) throws -> Int64
     func completeTranscriptionEntry(
         id: Int64,
@@ -3475,7 +3577,8 @@ extension DatabaseManager: TranscriptionHistoryStoring {
         audioDevice: String?,
         rawText: String?,
         latency: DictationLatencyTelemetry,
-        injectionMethod: String?
+        injectionMethod: String?,
+        finishing unfinishedID: Int64?
     ) throws -> Int64 {
         try saveTranscription(
             text: text,
@@ -3487,7 +3590,8 @@ extension DatabaseManager: TranscriptionHistoryStoring {
             audioDevice: audioDevice,
             rawText: rawText,
             latency: latency,
-            injectionMethod: injectionMethod
+            injectionMethod: injectionMethod,
+            finishing: unfinishedID
         )
     }
 

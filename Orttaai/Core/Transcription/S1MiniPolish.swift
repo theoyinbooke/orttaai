@@ -118,9 +118,6 @@ final class S1MiniPolishController {
     private let locator: ModelDirectoryLocator
     private var loadedModel: BuiltInPolishModel?
     private var polisher: S1MiniPolisher?
-    /// Held while the model is loaded: it's memory-mapped from the model
-    /// folder, which may need a security scope.
-    private var access: ModelStorageAccess?
     private var loading: (model: BuiltInPolishModel, task: Task<S1MiniPolisher?, Never>)?
     /// The warm-up run for the loaded model, so it runs once per load (or when hints change).
     private var warming: (model: BuiltInPolishModel, task: Task<Void, Never>)?
@@ -340,7 +337,6 @@ final class S1MiniPolishController {
         let previous = loadedModel
         polisher = nil
         loadedModel = nil
-        access = nil
         if let previous {
             statuses[previous] = .installed
         }
@@ -376,12 +372,14 @@ final class S1MiniPolishController {
             let path = ExpressModelStore.folder(for: model.package, in: access.url)
                 .appendingPathComponent(model.fileName).path
             let loaded = S1MiniPolisher(modelPath: path, promptSchema: model.promptSchema)
+            // The folder may need a security scope, but only until the model
+            // is in memory: nothing is read from its file after that.
             let seconds = try await loaded.load()
+            withExtendedLifetime(access) {}
             guard generation == loadGeneration else {
                 await loaded.unload()
                 return nil
             }
-            self.access = access
             self.loadedModel = model
             self.polisher = loaded
             setStatus(.ready, for: model)

@@ -836,6 +836,31 @@ final class DictationCoordinator {
             let transcript = try await transcriptionService.finalizeLiveTranscription(audioSamples: samples)
             transcriptionMs = Int((CFAbsoluteTimeGetCurrent() - transcriptionStart) * 1000)
 
+            let resolvedModelID: String = {
+                if !loadedModelID.isEmpty {
+                    return loadedModelID
+                }
+                let activeModelID = settings.activeModelId.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !activeModelID.isEmpty {
+                    return activeModelID
+                }
+                return settings.selectedModelId
+            }()
+
+            // From here on a model rewrites the words, inside this process or
+            // on a local server. Whatever happens to it, or to the app, they
+            // are already kept, and come back to History at the next launch.
+            let keepTranscript = {
+                self.keepUnfinishedDictation(
+                    transcript,
+                    appName: appName,
+                    bundleID: appBundleID,
+                    recordingMs: recordingDurationMs,
+                    modelId: resolvedModelID
+                )
+            }
+            var unfinishedID: Int64?
+
             // Text was selected when this dictation started and the words
             // are an instruction for it: edit the selection instead of
             // typing the instruction over it. The words are checked first,
@@ -855,6 +880,7 @@ final class DictationCoordinator {
                 sessionKind = .edit
                 editSelection = selected
                 editFromDictationKey = true
+                unfinishedID = keepTranscript()
                 Logger.dictation.info("Dictation treated as an edit of the selection (\(selected.text.count) chars)")
             }
 
@@ -874,12 +900,14 @@ final class DictationCoordinator {
                 )
                 switch result {
                 case .applied, .savedNotInserted:
+                    // The words are kept with the edit they made.
+                    if let unfinishedID { discardUnfinishedDictation(unfinishedID) }
                     return
                 case .notApplied:
                     if editFromDictationKey {
                         // The words were spoken on the dictation key: keep
                         // them in History like any other dictation.
-                        await saveUnappliedInstruction(transcript, appName: appName, bundleID: appBundleID, recordingMs: recordingDurationMs, processingStart: processingStart)
+                        await saveUnappliedInstruction(transcript, appName: appName, bundleID: appBundleID, recordingMs: recordingDurationMs, processingStart: processingStart, finishing: unfinishedID)
                     }
                     return
                 case .modelUnavailable:
@@ -893,26 +921,17 @@ final class DictationCoordinator {
                 Logger.dictation.info("Edit model unavailable; inserting the dictation as typed")
             }
 
+            if unfinishedID == nil { unfinishedID = keepTranscript() }
             let textProcessStart = CFAbsoluteTimeGetCurrent()
             let input = TextProcessorInput(
                 rawTranscript: transcript,
                 targetApp: appName,
                 mode: .raw,
-                deferPolish: false
+                // Words that couldn't be kept aren't risked on a model.
+                deferPolish: unfinishedID == nil
             )
             let output = await processedText(input)
             textProcessingMs = Int((CFAbsoluteTimeGetCurrent() - textProcessStart) * 1000)
-
-            let resolvedModelID: String = {
-                if !loadedModelID.isEmpty {
-                    return loadedModelID
-                }
-                let activeModelID = settings.activeModelId.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !activeModelID.isEmpty {
-                    return activeModelID
-                }
-                return settings.selectedModelId
-            }()
 
             // Persist the final transcript before interacting with another
             // application. A destination crash or failed paste must never make
@@ -935,7 +954,8 @@ final class DictationCoordinator {
                     appActivationMs: nil,
                     clipboardRestoreDelayMs: nil
                 ),
-                injectionMethod: nil
+                injectionMethod: nil,
+                finishing: unfinishedID
             )
 
             // Deliver the saved final text once to the app that was focused
@@ -1244,7 +1264,8 @@ final class DictationCoordinator {
         appName: String?,
         bundleID: String?,
         recordingMs: Int,
-        processingStart: CFAbsoluteTime
+        processingStart: CFAbsoluteTime,
+        finishing unfinishedID: Int64? = nil
     ) async {
         _ = await persistTranscription(
             text: transcript,
@@ -1262,8 +1283,44 @@ final class DictationCoordinator {
                 appActivationMs: nil,
                 clipboardRestoreDelayMs: nil
             ),
-            injectionMethod: nil
+            injectionMethod: nil,
+            finishing: unfinishedID
         )
+    }
+
+    /// Keeps what was heard until the dictation is in History. One attempt:
+    /// the person is waiting for their text. Nil when it couldn't be kept.
+    private func keepUnfinishedDictation(
+        _ transcript: String,
+        appName: String?,
+        bundleID: String?,
+        recordingMs: Int,
+        modelId: String
+    ) -> Int64? {
+        do {
+            return try historyStore.saveUnfinishedDictation(
+                transcript: transcript,
+                appName: appName,
+                bundleID: bundleID,
+                recordingMs: recordingMs,
+                modelId: modelId,
+                audioDevice: recordingInputDeviceName,
+                createdAt: Date()
+            )
+        } catch {
+            Logger.dictation.error(
+                "Couldn't keep the transcript before Polish, so it isn't polished: \(error.localizedDescription, privacy: .public)"
+            )
+            return nil
+        }
+    }
+
+    private func discardUnfinishedDictation(_ id: Int64) {
+        do {
+            try historyStore.discardUnfinishedDictation(id: id)
+        } catch {
+            Logger.dictation.error("Couldn't discard a kept transcript: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     /// Persists an edit-command history entry with the same bounded-retry
@@ -1320,7 +1377,8 @@ final class DictationCoordinator {
         processingMs: Int,
         modelId: String,
         latency: DictationLatencyTelemetry,
-        injectionMethod: InjectionMethod?
+        injectionMethod: InjectionMethod?,
+        finishing unfinishedID: Int64?
     ) async -> Int64? {
         var lastError: Error?
         for attempt in 1...Self.historySaveAttempts {
@@ -1335,7 +1393,8 @@ final class DictationCoordinator {
                     audioDevice: recordingInputDeviceName,
                     rawText: rawText,
                     latency: latency,
-                    injectionMethod: injectionMethod?.rawValue
+                    injectionMethod: injectionMethod?.rawValue,
+                    finishing: unfinishedID
                 )
             } catch {
                 lastError = error

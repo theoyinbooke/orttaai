@@ -348,6 +348,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if let recoveryApplied {
                 Logger.database.warning("Database recovered at launch via \(recoveryApplied.rawValue, privacy: .public)")
             }
+            // Before the coordinator exists, so no dictation is in progress.
+            do {
+                let recovered = try db.recoverUnfinishedDictations()
+                if recovered > 0 {
+                    Logger.database.notice("Moved \(recovered, privacy: .public) unfinished dictation(s) from the last run into History")
+                }
+            } catch {
+                // They stay where they are, for the next launch.
+                Logger.database.error("Couldn't recover unfinished dictations: \(error.localizedDescription, privacy: .public)")
+            }
 
             let baseTextProcessor = RuleBasedTextProcessor(databaseManager: db, settings: settings)
             let localLLMProcessor = LocalLLMTextProcessor(
